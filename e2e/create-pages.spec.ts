@@ -1,5 +1,3 @@
-import { statSync } from 'node:fs';
-import path from 'node:path';
 import { type Page, expect } from '@playwright/test';
 import {
   FETCH_ERROR_MESSAGES,
@@ -71,13 +69,30 @@ const waitForSelectorSeen = async (page: Page, selector: string) => {
     .toBe(true);
 };
 
+const expectNoPageErrorFor = async (page: Page) => {
+  const errors: string[] = [];
+  const onPageError = (err: Error) => errors.push(err.message);
+
+  page.on('pageerror', onPageError);
+  try {
+    // eslint-disable-next-line playwright/no-wait-for-timeout
+    await page.waitForTimeout(500);
+  } finally {
+    page.off('pageerror', onPageError);
+  }
+
+  expect(errors).toEqual([]);
+};
+
 test.describe(`create-pages`, () => {
   let port: number;
   let stopApp: () => Promise<void>;
-  let fixtureDir: string;
+  const serverOutput: string[] = [];
 
   test.beforeAll(async ({ mode }) => {
-    ({ port, stopApp, fixtureDir } = await startApp(mode));
+    ({ port, stopApp } = await startApp(mode, {
+      onServerOutput: (data) => serverOutput.push(data),
+    }));
   });
 
   test.afterAll(async () => {
@@ -108,11 +123,107 @@ test.describe(`create-pages`, () => {
   test('foo', async ({ page }) => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/foo']", { noWaitAfter: true });
+    await page.locator("a[href='/foo']").click({ noWaitAfter: true });
     await waitForSelectorText(page, 'h2', 'Foo');
 
     await page.goto(`http://localhost:${port}/foo`);
     await expect(page.getByRole('heading', { name: 'Foo' })).toBeVisible();
+  });
+
+  test('search params (props.search + useSearch + setSearch)', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/search?q=hi&page=2`);
+    await waitForHydration(page);
+    // server component received the parsed, typed search
+    await expect(page.getByTestId('server-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+    // client useSearch resolved the same codec by id and re-parsed the query
+    await expect(page.getByTestId('client-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+    // setSearch serializes with the codec, navigates, and the route re-renders
+    await page.getByTestId('next-page').click();
+    await expect(page).toHaveURL(/[?&]page=3(&|$)/);
+    await expect(page.getByTestId('client-search')).toHaveText(
+      '{"q":"hi","page":3}',
+    );
+    await expect(page.getByTestId('server-search')).toHaveText(
+      '{"q":"hi","page":3}',
+    );
+  });
+
+  test('search params (cross-route push with typed search)', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/`);
+    await waitForHydration(page);
+    // push({ to: '/search', search }) serializes via the target route's codec,
+    // resolved from the route -> codec id map shipped to the client
+    await page.getByTestId('home-to-search').click();
+    await expect(page).toHaveURL(/\/search\?q=hello&page=5$/);
+    await expect(page.getByTestId('server-search')).toHaveText(
+      '{"q":"hello","page":5}',
+    );
+    await expect(page.getByTestId('client-search')).toHaveText(
+      '{"q":"hello","page":5}',
+    );
+  });
+
+  test('search params (cross-route Link with typed search)', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/`);
+    await waitForHydration(page);
+    // <Link to={{ to: '/search', search }}> serializes via the target codec too
+    await page.getByTestId('home-to-search-link').click();
+    await expect(page).toHaveURL(/\/search\?q=linked&page=7$/);
+    await expect(page.getByTestId('server-search')).toHaveText(
+      '{"q":"linked","page":7}',
+    );
+    await expect(page.getByTestId('client-search')).toHaveText(
+      '{"q":"linked","page":7}',
+    );
+  });
+
+  test('search params (cross-route Link serializes its href during SSR)', async () => {
+    // The cross-route <Link to={{ to: '/search', search }}> serializes its href
+    // on the server. This requires the route -> codec id map to be available
+    // during SSR (not only the browser-injected global), otherwise the link
+    // throws while rendering and its href is missing from the server HTML.
+    const res = await fetch(`http://localhost:${port}/`);
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('data-testid="home-to-search-link"');
+    expect(html).toContain('/search?q=linked');
+  });
+
+  test('search params (typed structured redirect serializes search via server codec)', async ({
+    page,
+  }) => {
+    // unstable_redirect({ to: '/search', search }) is typed against /search's
+    // codec and serialized server-side via the codec-instance registry; the
+    // browser follows the 307 to the built href.
+    await page.goto(`http://localhost:${port}/redirect-to-search`);
+    await waitForHydration(page);
+    await expect(page).toHaveURL(/\/search\?q=hi&page=2$/);
+    await expect(page.getByTestId('server-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+  });
+
+  test('search params (typed structured redirect to a dynamic route with a codec)', async ({
+    request,
+  }) => {
+    // resolves the codec for a dynamic route (/items/[id]) and serializes both
+    // params and search into the Location (catches a route-key normalization
+    // mismatch, which would otherwise throw instead of redirecting)
+    const res = await request.get(`http://localhost:${port}/redirect-to-item`, {
+      maxRedirects: 0,
+    });
+    expect(res.status()).toBe(307);
+    expect(res.headers()['location']).toBe('/items/7?q=hi&page=2');
   });
 
   test('dynamic', async ({ page }) => {
@@ -155,15 +266,14 @@ test.describe(`create-pages`, () => {
   test('jump', async ({ page }) => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/foo']", { noWaitAfter: true });
+    await page.locator("a[href='/foo']").click({ noWaitAfter: true });
     await waitForSelectorText(page, 'h2', 'Foo');
-    await page.click('text=Jump to random page');
-    // eslint-disable-next-line playwright/no-wait-for-timeout
-    await page.waitForTimeout(500); // need to wait not to error
-    await expect(page.getByRole('heading', { level: 2 })).toBeVisible();
+    await page.locator('text=Jump to random page').click();
+    await expectNoPageErrorFor(page);
     await expect(
       page.getByRole('heading', { level: 2, name: 'Foo' }),
     ).toBeHidden();
+    await expect(page.getByRole('heading', { level: 2 })).toBeVisible();
   });
 
   test('jump with setState', async ({ page }) => {
@@ -171,19 +281,58 @@ test.describe(`create-pages`, () => {
     page.on('pageerror', (err) => errors.push(err.message));
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/foo']", { noWaitAfter: true });
+    await page.locator("a[href='/foo']").click({ noWaitAfter: true });
     await waitForSelectorText(page, 'h2', 'Foo');
-    await page.click('text=Jump with setState');
+    await page.locator('text=Jump with setState').click();
     await expect(
       page.getByRole('heading', { name: 'Baz', exact: true }),
     ).toBeVisible();
     expect(errors).toEqual([]);
   });
 
+  test('server action rerenders route with js', async ({ page }) => {
+    const submittedName = `With JS ${Date.now()}`;
+    await page.goto(`http://localhost:${port}/rerender-action`);
+    await waitForHydration(page);
+    await expect(
+      page.getByRole('heading', { name: 'Rerender Action' }),
+    ).toBeVisible();
+    await page.getByLabel('Name').fill(submittedName);
+    await page.getByRole('button', { name: 'Submit Rerender' }).click();
+    await expect(page.getByTestId('rerender-action-message')).toHaveText(
+      `Submitted: ${submittedName}`,
+    );
+    await expect(page.locator('body')).not.toContainText('getRerender');
+  });
+
+  test('server action rerenders route without js', async ({ browser }) => {
+    const context = await browser.newContext({
+      javaScriptEnabled: false,
+    });
+    const page = await context.newPage();
+    const submittedName = `No JS ${Date.now()}`;
+    try {
+      await page.goto(`http://localhost:${port}/rerender-action`);
+      await expect(
+        page.getByRole('heading', { name: 'Rerender Action' }),
+      ).toBeVisible();
+      await page.getByLabel('Name').fill(submittedName);
+      await page.getByRole('button', { name: 'Submit Rerender' }).click();
+      await expect(page.getByTestId('rerender-action-message')).toHaveText(
+        `Submitted: ${submittedName}`,
+      );
+      await expect(page.locator('body')).not.toContainText('getRerender');
+    } finally {
+      await page.close();
+      await context.close();
+    }
+  });
+
   test('errors', async ({ page }) => {
+    serverOutput.splice(0);
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/error']");
+    await page.locator("a[href='/error']").click();
     await expect(
       page.getByRole('heading', { name: 'Error Page' }),
     ).toBeVisible();
@@ -196,13 +345,16 @@ test.describe(`create-pages`, () => {
     ).toBeVisible();
     await expect(
       page.getByTestId('server-throws').getByTestId('throws-error'),
-    ).toHaveText('Something unexpected happened');
+    ).toHaveText('Internal Server Error');
+    await expect
+      .poll(() => serverOutput.join(''))
+      .toContain('Input is required');
   });
 
   test('server function unreachable', async ({ page, mode, browserName }) => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/error']");
+    await page.locator("a[href='/error']").click();
     await expect(
       page.getByRole('heading', { name: 'Error Page' }),
     ).toBeVisible();
@@ -226,7 +378,7 @@ test.describe(`create-pages`, () => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
     await stopApp();
-    await page.click("a[href='/error']");
+    await page.locator("a[href='/error']").click();
     // Default router client error boundary is reached
     await expect(page.locator('p')).toContainText(
       FETCH_ERROR_MESSAGES[browserName],
@@ -244,11 +396,57 @@ test.describe(`create-pages`, () => {
     ).toBeVisible();
     const pendingSeen = waitForSelectorSeen(page, PENDING_SELECTOR);
     await clickClientLink(page, '/long-suspense/2');
+    await page.waitForFunction(
+      ([pendingSel, sel]) => {
+        const pathname = window.location.pathname;
+        const pendingElement = document.querySelector(pendingSel);
+        const heading = document.querySelector(sel);
+        return (
+          pendingElement?.textContent === 'Pending...' &&
+          pathname === '/long-suspense/1' &&
+          heading?.textContent === 'Long Suspense Page 1'
+        );
+      },
+      [PENDING_SELECTOR, SELECTOR] as const,
+      { timeout: 1000 },
+    );
     await pendingSeen;
     await waitForSelectorText(page, SELECTOR, 'Long Suspense Page 2');
+    const pendingSeen2 = waitForSelectorSeen(page, PENDING_SELECTOR);
     await clickClientLink(page, '/long-suspense/3');
+    await page.waitForFunction(
+      ([pendingSel, sel]) => {
+        const pathname = window.location.pathname;
+        const pendingElement = document.querySelector(pendingSel);
+        const heading = document.querySelector(sel);
+        return (
+          pendingElement?.textContent === 'Pending...' &&
+          pathname === '/long-suspense/2' &&
+          heading?.textContent === 'Long Suspense Page 2'
+        );
+      },
+      [PENDING_SELECTOR, SELECTOR] as const,
+      { timeout: 1000 },
+    );
+    await pendingSeen2;
     await waitForSelectorText(page, SELECTOR, 'Long Suspense Page 3');
+    const pendingSeen3 = waitForSelectorSeen(page, PENDING_SELECTOR);
     await clickClientLink(page, '/long-suspense/2');
+    await page.waitForFunction(
+      ([pendingSel, sel]) => {
+        const pathname = window.location.pathname;
+        const pendingElement = document.querySelector(pendingSel);
+        const heading = document.querySelector(sel);
+        return (
+          pendingElement?.textContent === 'Pending...' &&
+          pathname === '/long-suspense/3' &&
+          heading?.textContent === 'Long Suspense Page 3'
+        );
+      },
+      [PENDING_SELECTOR, SELECTOR] as const,
+      { timeout: 1000 },
+    );
+    await pendingSeen3;
     await waitForSelectorText(page, SELECTOR, 'Long Suspense Page 2');
   });
 
@@ -296,13 +494,21 @@ test.describe(`create-pages`, () => {
     expect(await res.text()).toBe('');
   });
 
-  test('api empty (PRD)', async ({ mode }) => {
+  test('static api is served from build-time pre-generation', async ({
+    mode,
+  }) => {
     test.skip(mode !== 'PRD', 'PRD only test');
-    expect(
-      statSync(
-        path.join(fixtureDir, 'dist', 'public', 'api', 'empty'),
-      ).isFile(),
-    ).toBe(true);
+    // `/api/cache-time` is a static API whose handler returns
+    // `Date.now()`. With build-time pre-generation it was emitted at
+    // build (before this test started), so the returned timestamp is
+    // older than `curr`. Without pre-generation the handler would run
+    // at request time, after `curr`. The route is dedicated so this
+    // test is the first request to it in the process.
+    const curr = Date.now();
+    const res = await fetch(`http://localhost:${port}/api/cache-time`);
+    expect(res.status).toBe(200);
+    const time = Number(await res.text());
+    expect(time).toBeLessThan(curr);
   });
 
   test('api hi with POST', async () => {
@@ -364,6 +570,18 @@ test.describe(`create-pages`, () => {
     });
   });
 
+  test('static api wildcard passes correct params', async () => {
+    const res1 = await fetch(
+      `http://localhost:${port}/api/static-wildcard/a/b`,
+    );
+    expect(res1.status).toBe(200);
+    expect(await res1.json()).toEqual({ params: { slugs: ['a', 'b'] } });
+
+    const res2 = await fetch(`http://localhost:${port}/api/static-wildcard/c`);
+    expect(res2.status).toBe(200);
+    expect(await res2.json()).toEqual({ params: { slugs: ['c'] } });
+  });
+
   test('exactPath', async ({ page }) => {
     await page.goto(`http://localhost:${port}/exact/[slug]/[...wild]`);
     await expect(
@@ -410,15 +628,192 @@ test.describe(`create-pages`, () => {
     ).toBeVisible();
     const dynamicTime = await whatTime('Dynamic Layout');
     const staticTime = await whatTime('Static Layout');
-    expect(Math.abs(dynamicTime - staticTime)).toBeLessThanOrEqual(1000);
+    expect(staticTime).toBeLessThan(dynamicTime);
 
     await page.getByRole('link', { name: 'Home' }).click();
-    // eslint-disable-next-line playwright/no-wait-for-timeout
-    await page.waitForTimeout(1000);
+    await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
     await page.getByRole('link', { name: 'Nested Layouts' }).click();
+    await expect(
+      page.getByRole('heading', { name: 'Nested Layouts page' }),
+    ).toBeVisible();
     const dynamicTime2 = await whatTime('Dynamic Layout');
     const staticTime2 = await whatTime('Static Layout');
+    expect(dynamicTime2).not.toEqual(dynamicTime);
+    expect(staticTime2).toEqual(staticTime);
     expect(dynamicTime2).not.toEqual(staticTime2);
+  });
+
+  test('dynamic layout receives parent slug but not child slug', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/layout-props/dynamic/en/post-1`);
+    await expect(
+      page.getByRole('heading', {
+        name: 'Dynamic Parent Layout',
+        exact: true,
+        level: 2,
+      }),
+    ).toBeVisible();
+    await expect(page.getByTestId('dynamic-layout-props-keys')).toHaveText(
+      'lang',
+    );
+    await expect(page.getByTestId('dynamic-layout-props-lang')).toHaveText(
+      'en',
+    );
+    await expect(page.getByTestId('dynamic-layout-props-slug')).toHaveText(
+      'missing',
+    );
+    await expect(
+      page.getByRole('heading', { name: 'Dynamic Layout Props Page post-1' }),
+    ).toBeVisible();
+  });
+
+  test('static layout receives parent slug but not child slug', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/layout-props/static/en/post-1`);
+    await expect(
+      page.getByRole('heading', {
+        name: 'Static Parent Layout',
+        exact: true,
+        level: 2,
+      }),
+    ).toBeVisible();
+    await expect(page.getByTestId('static-layout-props-keys')).toHaveText(
+      'lang',
+    );
+    await expect(page.getByTestId('static-layout-props-lang')).toHaveText('en');
+    await expect(page.getByTestId('static-layout-props-slug')).toHaveText(
+      'missing',
+    );
+    await expect(
+      page.getByRole('heading', { name: 'Static Layout Props Page post-1' }),
+    ).toBeVisible();
+  });
+
+  test('dynamic layout receives all parent slugs in a complex path but not child slugs', async ({
+    page,
+  }) => {
+    await page.goto(
+      `http://localhost:${port}/layout-props/dynamic-complex/aaa/parent-b/ccc/parent-d/eee/child-f`,
+    );
+    await expect(
+      page.getByRole('heading', {
+        name: 'Dynamic Complex Layout',
+        exact: true,
+        level: 2,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId('dynamic-complex-layout-props-keys'),
+    ).toHaveText('bbb,ddd');
+    await expect(
+      page.getByTestId('dynamic-complex-layout-props-bbb'),
+    ).toHaveText('parent-b');
+    await expect(
+      page.getByTestId('dynamic-complex-layout-props-ddd'),
+    ).toHaveText('parent-d');
+    await expect(
+      page.getByTestId('dynamic-complex-layout-props-fff'),
+    ).toHaveText('missing');
+    await expect(
+      page.getByRole('heading', {
+        name: 'Dynamic Complex Layout Props Page child-f',
+      }),
+    ).toBeVisible();
+  });
+
+  test('static grouped layout receives parent slugs and keeps cache separated by concrete path', async ({
+    page,
+  }) => {
+    await page.goto(
+      `http://localhost:${port}/layout-props/static-grouped/en/docs/post-1`,
+    );
+    await expect(
+      page.getByRole('heading', {
+        name: 'Static Grouped Layout',
+        exact: true,
+        level: 2,
+      }),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId('static-grouped-layout-props-keys'),
+    ).toHaveText('lang,section');
+    await expect(
+      page.getByTestId('static-grouped-layout-props-lang'),
+    ).toHaveText('en');
+    await expect(
+      page.getByTestId('static-grouped-layout-props-section'),
+    ).toHaveText('docs');
+    await expect(
+      page.getByTestId('static-grouped-layout-props-slug'),
+    ).toHaveText('missing');
+    await expect(
+      page.getByRole('heading', {
+        name: 'Static Grouped Layout Props Page post-1',
+      }),
+    ).toBeVisible();
+
+    await page.goto(
+      `http://localhost:${port}/layout-props/static-grouped/fr/blog/post-2`,
+    );
+    await expect(
+      page.getByTestId('static-grouped-layout-props-keys'),
+    ).toHaveText('lang,section');
+    await expect(
+      page.getByTestId('static-grouped-layout-props-lang'),
+    ).toHaveText('fr');
+    await expect(
+      page.getByTestId('static-grouped-layout-props-section'),
+    ).toHaveText('blog');
+    await expect(
+      page.getByTestId('static-grouped-layout-props-slug'),
+    ).toHaveText('missing');
+    await expect(
+      page.getByRole('heading', {
+        name: 'Static Grouped Layout Props Page post-2',
+      }),
+    ).toBeVisible();
+
+    await page.goto(
+      `http://localhost:${port}/layout-props/static-grouped/en/docs/post-1`,
+    );
+    await expect(
+      page.getByTestId('static-grouped-layout-props-lang'),
+    ).toHaveText('en');
+    await expect(
+      page.getByTestId('static-grouped-layout-props-section'),
+    ).toHaveText('docs');
+  });
+
+  test('static layout under dynamic layout is pre-cached at build time', async ({
+    browser,
+    mode,
+  }) => {
+    test.skip(mode !== 'PRD', 'Only relevant in production mode');
+    const getStaticTime = async (port: number) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await page.goto(`http://localhost:${port}/nested-layouts`);
+      const text = await page
+        .getByRole('heading', { name: 'Static Layout' })
+        .textContent();
+      await context.close();
+      return text!.replace('Static Layout ', '');
+    };
+    // Stop the shared server, start two fresh instances and compare.
+    // If the static layout is pre-cached at build time, both runs see
+    // the same timestamp. If rendered at runtime, they differ.
+    await stopApp();
+    const run1 = await startApp(mode);
+    const time1 = await getStaticTime(run1.port);
+    await run1.stopApp();
+    const run2 = await startApp(mode);
+    const time2 = await getStaticTime(run2.port);
+    await run2.stopApp();
+    // Restart the shared server for remaining tests
+    ({ port, stopApp } = await startApp(mode));
+    expect(time1).toBe(time2);
   });
 
   test('no ssr', async ({ page }) => {
@@ -445,9 +840,9 @@ test.describe(`create-pages`, () => {
     expect(dynamicSliceText.startsWith('Slice 002')).toBeTruthy();
 
     await page.getByRole('link', { name: 'Home' }).click();
-    // eslint-disable-next-line playwright/no-wait-for-timeout
-    await page.waitForTimeout(1000);
+    await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
     await page.getByRole('link', { name: 'Slices' }).click();
+    await expect(page.getByRole('heading', { name: 'Slices' })).toBeVisible();
 
     // test dynamic and static slices behavior after soft navigation
     const staticSliceText2 = page.getByTestId('slice001');

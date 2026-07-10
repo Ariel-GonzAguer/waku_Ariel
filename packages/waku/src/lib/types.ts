@@ -1,11 +1,14 @@
 import type { ReactNode } from 'react';
 import type { Config } from '../config.js';
+import type { Etags } from './utils/etags.js';
 
 type Elements = Record<string, unknown>;
 
 export type Unstable_RenderRsc = (
   elements: Elements,
   options?: {
+    value?: unknown;
+    etags?: Etags;
     unstable_clientModuleCallback?: (ids: string[]) => void;
   },
 ) => Promise<ReadableStream>;
@@ -47,6 +50,7 @@ export type Unstable_HandleRequest = (
   ) & {
     pathname: string;
     req: Request;
+    etags?: Etags;
   },
   utils: {
     renderRsc: Unstable_RenderRsc;
@@ -62,12 +66,12 @@ export type Unstable_HandleBuild = (utils: {
   renderHtml: Unstable_RenderHtml;
   rscPath2pathname: (rscPath: string) => string;
   saveBuildMetadata: (key: string, value: string) => Promise<void>;
-  withRequest: <T>(req: Request, fn: () => T) => T;
   generateFile: (
     fileName: string,
     body: ReadableStream | string,
   ) => Promise<void>;
   generateDefaultHtml: (fileName: string) => Promise<void>;
+  unstable_registerPrunableFile: (srcPath: string) => void;
 }) => Promise<void>;
 
 export type Unstable_Handlers = {
@@ -81,6 +85,7 @@ export type Unstable_ServerEntry = {
   build: (
     utils: {
       emitFile: Unstable_EmitFile;
+      unstable_registerPrunableFile: (srcPath: string) => void;
     },
     ...args: any[]
   ) => Promise<void>;
@@ -91,12 +96,12 @@ export type Unstable_ServerEntry = {
 };
 
 export type Unstable_ProcessRequest = (
-  req: Request,
+  arg: Parameters<Unstable_ServerEntry['fetch']>[0],
 ) => Promise<Response | null>;
 
-export type Unstable_ProcessBuild = (utils: {
-  emitFile: Unstable_EmitFile;
-}) => Promise<void>;
+export type Unstable_ProcessBuild = (
+  arg: Parameters<Unstable_ServerEntry['build']>[0],
+) => Promise<void>;
 
 export type Unstable_CreateServerEntryAdapter = <Options>(
   fn: (
@@ -104,7 +109,7 @@ export type Unstable_CreateServerEntryAdapter = <Options>(
       handlers: Unstable_Handlers;
       processRequest: Unstable_ProcessRequest;
       processBuild: Unstable_ProcessBuild;
-      setAllEnv: (newEnv: Readonly<Record<string, string>>) => void;
+      setAllEnv: (newEnv: Readonly<Record<string, unknown>>) => void;
       config: Omit<Required<Config>, 'vite'>;
       isBuild: boolean;
       notFoundHtml: string;

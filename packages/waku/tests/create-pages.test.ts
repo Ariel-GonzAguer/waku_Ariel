@@ -1,9 +1,10 @@
-import type { PropsWithChildren } from 'react';
+import type { PropsWithChildren, ReactNode } from 'react';
 import { expectType } from 'ts-expect';
 import type { TypeEqual } from 'ts-expect';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockedFunction } from 'vitest';
-import { parsePathWithSlug } from '../src/lib/utils/path.js';
+import { getErrorInfo } from '../src/lib/utils/custom-errors.js';
+import { Children } from '../src/minimal/client.js';
 import type { PathsForPages } from '../src/router/base-types.js';
 import type { GetSlugs } from '../src/router/create-pages-utils/inferred-path-types.js';
 import {
@@ -24,6 +25,7 @@ import type {
   StaticSlugRoutePathsTuple,
 } from '../src/router/create-pages.js';
 import { unstable_defineRouter } from '../src/router/define-router.js';
+import { parsePathWithSlug } from '../src/router/isomorphic-utils/path-spec.js';
 
 function Fake() {
   return null;
@@ -110,6 +112,8 @@ describe('type tests', () => {
     expectType<PathWithoutSlug<'/test/a'>>('/test/a');
     // @ts-expect-error: PathWithoutSlug does not allow slugs - surprise!
     expectType<PathWithoutSlug<'/test/[slug]'>>('/test/[slug]');
+    // @ts-expect-error: PathWithoutSlug does not allow prefixed slugs either
+    expectType<PathWithoutSlug<'/@[username]'>>('/@[username]');
   });
   it('PathWithSlug', () => {
     expectType<PathWithSlug<'/test/[slug]', 'slug'>>('/test/[slug]');
@@ -119,6 +123,12 @@ describe('type tests', () => {
     expectType<PathWithSlug<'/test/[a]', 'a'>>('/test/[a]/[b]');
     // @ts-expect-error: PathWithSlug fails if the slug-id is not in the path.
     expectType<PathWithSlug<'/test/[a]/[b]', 'c'>>('/test/[a]/[b]');
+    // Prefixed slugs
+    expectType<PathWithSlug<'/@[username]', 'username'>>('/@[username]');
+    expectType<PathWithSlug<'/u-[id]', 'id'>>('/u-[id]');
+    expectType<PathWithSlug<'/users/@[username]/posts', 'username'>>(
+      '/users/@[username]/posts',
+    );
   });
   it('PathWithWildcard', () => {
     expectType<PathWithWildcard<'/test/[...path]', never, 'path'>>(
@@ -137,6 +147,12 @@ describe('type tests', () => {
     expectType<HasSlugInPath<'/test/[a]/[b]', 'b'>>(true);
     expectType<HasSlugInPath<'/test/[a]/[b]', 'c'>>(false);
     expectType<HasSlugInPath<'/test/[a]/[b]', 'd'>>(false);
+    // Prefixed slugs
+    expectType<HasSlugInPath<'/@[username]', 'username'>>(true);
+    expectType<HasSlugInPath<'/@[username]', 'other'>>(false);
+    expectType<HasSlugInPath<'/u-[id]', 'id'>>(true);
+    expectType<HasSlugInPath<'/test/pre-[id]-suf', 'id'>>(true);
+    expectType<HasSlugInPath<'/users/@[username]/posts', 'username'>>(true);
   });
   it('IsValidPathInSlugPath', () => {
     expectType<IsValidPathInSlugPath<'/test/[a]/[b]'>>(true);
@@ -160,6 +176,11 @@ describe('type tests', () => {
     expectType<GetSlugs<'/test/[a]/[b]'>>(['a', 'b']);
     expectType<GetSlugs<'/test/[a]/[b]/[c]'>>(['a', 'b', 'c']);
     expectType<GetSlugs<'/test/[a]/[b]/[c]/[d]'>>(['a', 'b', 'c', 'd']);
+    // Prefixed slugs
+    expectType<GetSlugs<'/@[username]'>>(['username']);
+    expectType<GetSlugs<'/u-[id]'>>(['id']);
+    expectType<GetSlugs<'/pre-[id]-suf'>>(['id']);
+    expectType<GetSlugs<'/users/@[username]/posts'>>(['username']);
   });
   it('StaticSlugRoutePathsTuple', () => {
     expectType<StaticSlugRoutePathsTuple<'/test/[a]/[b]'>>(['a', 'b']);
@@ -239,6 +260,17 @@ describe('type tests', () => {
 
       // good
       createPage({ render: 'dynamic', path: '/[a]', component: () => 'Hello' });
+      // good - prefixed slugs
+      createPage({
+        render: 'dynamic',
+        path: '/@[username]',
+        component: () => 'Hello',
+      });
+      createPage({
+        render: 'dynamic',
+        path: '/u-[id]',
+        component: () => 'Hello',
+      });
     });
   });
   describe('createLayout', () => {
@@ -287,6 +319,22 @@ describe('type tests', () => {
       // good
       createSlice({ render: 'static', component: () => null, id: 'slice001' });
     });
+    it('static with slug', () => {
+      const createSlice: CreateSlice = vi.fn();
+      // @ts-expect-error: staticPaths is required for static slug slice
+      createSlice({
+        render: 'static',
+        component: () => null,
+        id: 'dynamic/[id]',
+      });
+      // good
+      createSlice({
+        render: 'static',
+        component: () => null,
+        id: 'dynamic/[id]',
+        staticPaths: ['foo', 'bar'],
+      });
+    });
     it('dynamic', () => {
       const createSlice: CreateSlice = vi.fn();
       // @ts-expect-error: path is invalid
@@ -320,6 +368,12 @@ describe('type tests', () => {
         render: 'static',
         // @ts-expect-error: method is not valid
         method: 'foo',
+        handler: async () => Response.json('test'),
+      });
+      createApi({
+        path: '/',
+        render: 'static',
+        method: 'GET',
         // @ts-expect-error: null is not valid
         handler: () => null,
       });
@@ -460,6 +514,50 @@ describe('type tests', () => {
         TypeEqual<
           PathsForPages<typeof _multiplePageRouter>,
           '/' | '/foo' | `/bar/${string}` | `/buzz/thing/${string}`
+        >
+      >(true);
+    });
+
+    it('dynamic with prefixed slugs', () => {
+      const mockedCreatePages: typeof createPages = vi.fn();
+
+      const _prefixedRouter = mockedCreatePages(async ({ createPage }) => [
+        createPage({
+          render: 'dynamic',
+          path: '/@[username]',
+          component: () => 'Profile',
+        }),
+        createPage({
+          render: 'dynamic',
+          path: '/u-[id]',
+          component: () => 'User',
+        }),
+      ]);
+      expectType<
+        TypeEqual<
+          PathsForPages<typeof _prefixedRouter>,
+          `/@${string}` | `/u-${string}`
+        >
+      >(true);
+    });
+
+    it('static with prefixed slugs', () => {
+      const mockedCreatePages: typeof createPages = vi.fn();
+
+      const _prefixedStaticRouter = mockedCreatePages(
+        async ({ createPage }) => [
+          createPage({
+            render: 'static',
+            path: '/@[username]',
+            staticPaths: ['joe', 'alice'] as const,
+            component: () => 'Profile',
+          }),
+        ],
+      );
+      expectType<
+        TypeEqual<
+          PathsForPages<typeof _prefixedStaticRouter>,
+          '/@joe' | '/@alice'
         >
       >(true);
     });
@@ -788,6 +886,86 @@ describe('createPages pages and layouts', () => {
     ]);
   });
 
+  it('attaches slices to a static page declared under a pathless group', async () => {
+    const TestPage = () => null;
+    const TestSlice = () => null;
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'static',
+        path: '/(group)/foo',
+        component: TestPage,
+        slices: ['slice001'],
+      }),
+      createSlice({
+        render: 'static',
+        component: TestSlice,
+        id: 'slice001',
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = (await getConfigs()) as {
+      type: string;
+      slices?: string[];
+    }[];
+    const route = configs.find((c) => c.type === 'route');
+    expect(route?.slices).toEqual(['slice001']);
+  });
+
+  it('attaches slices to a dynamic page declared under a pathless group', async () => {
+    const TestPage = () => null;
+    const TestSlice = () => null;
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/(group)/[lang]',
+        component: TestPage,
+        slices: ['slice001'],
+      }),
+      createSlice({
+        render: 'static',
+        component: TestSlice,
+        id: 'slice001',
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = (await getConfigs()) as {
+      type: string;
+      slices?: string[];
+    }[];
+    const route = configs.find((c) => c.type === 'route');
+    expect(route?.slices).toEqual(['slice001']);
+  });
+
+  it('attaches slices to every concrete instance of a static slug page declared under a pathless group', async () => {
+    const TestPage = () => null;
+    const TestSlice = () => null;
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'static',
+        path: '/(group)/[lang]/about',
+        staticPaths: ['en', 'fr'] as const,
+        component: TestPage,
+        slices: ['slice001'],
+      }),
+      createSlice({
+        render: 'static',
+        component: TestSlice,
+        id: 'slice001',
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = (await getConfigs()) as {
+      type: string;
+      path?: { name?: string; type: string }[];
+      slices?: string[];
+    }[];
+    const routes = configs.filter((c) => c.type === 'route');
+    expect(routes).toHaveLength(2);
+    for (const route of routes) {
+      expect(route.slices).toEqual(['slice001']);
+    }
+  });
+
   it('creates a wildcard page with slices', async () => {
     const TestPage = () => null;
     const TestSlice = () => null;
@@ -831,6 +1009,243 @@ describe('createPages pages and layouts', () => {
         renderer: expect.any(Function),
       },
     ]);
+  });
+
+  it('creates a slice with slug pattern', async () => {
+    const TestPage = () => null;
+    const TestSlice = (_props: { id: string }) => null;
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/',
+        component: TestPage,
+      }),
+      createSlice({
+        render: 'dynamic',
+        component: TestSlice,
+        id: 'tooltip/[id]',
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = Array.from(await getConfigs());
+    const sliceConfig = configs.find(
+      (c: any) => c.type === 'slice' && c.id === 'tooltip/[id]',
+    );
+    expect(sliceConfig).toEqual({
+      type: 'slice',
+      id: 'tooltip/[id]',
+      pathSpec: [
+        { type: 'literal', name: 'tooltip' },
+        { type: 'group', name: 'id' },
+      ],
+      isStatic: false,
+      renderer: expect.any(Function),
+    });
+  });
+
+  it('creates a slice with nested slug pattern', async () => {
+    const TestPage = () => null;
+    const TestSlice = (_props: { category: string; id: string }) => null;
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/',
+        component: TestPage,
+      }),
+      createSlice({
+        render: 'dynamic',
+        component: TestSlice,
+        id: 'items/[category]/[id]',
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = Array.from(await getConfigs());
+    const sliceConfig = configs.find(
+      (c: any) => c.type === 'slice' && c.id === 'items/[category]/[id]',
+    );
+    expect(sliceConfig).toEqual({
+      type: 'slice',
+      id: 'items/[category]/[id]',
+      pathSpec: [
+        { type: 'literal', name: 'items' },
+        { type: 'group', name: 'category' },
+        { type: 'group', name: 'id' },
+      ],
+      isStatic: false,
+      renderer: expect.any(Function),
+    });
+  });
+
+  it('slug slice renderer passes params and children placeholder as props', async () => {
+    const TestPage = () => null;
+    const TestSlice = (_props: { id: string }) => null;
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/',
+        component: TestPage,
+      }),
+      createSlice({
+        render: 'dynamic',
+        component: TestSlice,
+        id: 'tooltip/[id]',
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = Array.from(await getConfigs());
+    const sliceConfig = configs.find(
+      (c: any) => c.type === 'slice' && c.id === 'tooltip/[id]',
+    ) as any;
+    const element = await sliceConfig.renderer({ id: '123' });
+    expect(element).toBeDefined();
+    expect(element.props.id).toBe('123');
+    expect(element.props.children.type).toBe(Children);
+  });
+
+  it('static slice without slug has no pathSpec', async () => {
+    const TestPage = () => null;
+    const TestSlice = () => null;
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/',
+        component: TestPage,
+      }),
+      createSlice({
+        render: 'static',
+        component: TestSlice,
+        id: 'simple',
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = Array.from(await getConfigs());
+    const sliceConfig = configs.find(
+      (c: any) => c.type === 'slice' && c.id === 'simple',
+    );
+    expect(sliceConfig).toEqual({
+      type: 'slice',
+      id: 'simple',
+      isStatic: true,
+      renderer: expect.any(Function),
+    });
+    expect(sliceConfig).not.toHaveProperty('pathSpec');
+  });
+
+  it('static slug slice expands staticPaths into concrete entries', async () => {
+    const TestPage = () => null;
+    const TestSlice = (_props: { id: string }) => null;
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/',
+        component: TestPage,
+      }),
+      createSlice({
+        render: 'static',
+        component: TestSlice,
+        id: 'dynamic/[id]',
+        staticPaths: ['foo', 'bar'],
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = Array.from(await getConfigs());
+    const sliceConfigs = configs.filter((c: any) => c.type === 'slice');
+    expect(sliceConfigs).toHaveLength(2);
+    expect(sliceConfigs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'slice',
+          id: 'dynamic/foo',
+          isStatic: true,
+        }),
+        expect.objectContaining({
+          type: 'slice',
+          id: 'dynamic/bar',
+          isStatic: true,
+        }),
+      ]),
+    );
+    // Concrete entries are literal — no pathSpec.
+    sliceConfigs.forEach((c: any) => expect(c).not.toHaveProperty('pathSpec'));
+    // Renderer binds the slug param: invoking the wrapper passes the
+    // mapped slug value through to the user's component as a prop.
+    const fooConfig = sliceConfigs.find((c: any) => c.id === 'dynamic/foo');
+    const wrapper = await (fooConfig as any).renderer();
+    const inner = (wrapper as any).type((wrapper as any).props);
+    expect(inner.props.id).toBe('foo');
+  });
+
+  it('static slug slice fails when staticPaths is missing', async () => {
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/',
+        component: () => null,
+      }),
+      // @ts-expect-error: staticPaths is required for slug slices
+      createSlice({
+        render: 'static',
+        component: () => null,
+        id: 'dynamic/[id]',
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    await expect(getConfigs).rejects.toThrowError(
+      /Static slice with slug requires staticPaths/,
+    );
+  });
+
+  it('static slug slice fails when staticPaths length does not match slugs', async () => {
+    createPages(async ({ createSlice, createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/',
+        component: () => null,
+      }),
+      createSlice({
+        render: 'static',
+        component: () => null,
+        id: 'items/[category]/[id]',
+        // @ts-expect-error: each entry must be [string, string] for two slugs
+        staticPaths: ['only-one'],
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    await expect(getConfigs).rejects.toThrowError(
+      'staticPaths does not match with slug pattern',
+    );
+  });
+
+  it('fails when two slices share the same id', async () => {
+    createPages(async ({ createSlice }) => [
+      createSlice({
+        render: 'static',
+        id: 'dup',
+        component: () => null,
+      }),
+      createSlice({
+        render: 'dynamic',
+        id: 'dup',
+        component: () => null,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    await expect(getConfigs).rejects.toThrowError('Duplicated slice id: dup');
+  });
+
+  it('fails when a static slug slice expansion produces a duplicate concrete id', async () => {
+    createPages(async ({ createSlice }) => [
+      createSlice({
+        render: 'static',
+        id: 'items/[id]',
+        component: () => null,
+        staticPaths: ['a', 'a'],
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    await expect(getConfigs).rejects.toThrowError(
+      'Duplicated slice id: items/a',
+    );
   });
 
   it('creates a nested static page', async () => {
@@ -1422,6 +1837,72 @@ describe('createPages pages and layouts', () => {
     ]);
   });
 
+  it('disables SSR on a static page with slugs and staticPaths', async () => {
+    createPages(async ({ createPage }) => [
+      createPage({
+        render: 'static',
+        path: '/post/[id]',
+        staticPaths: ['a', 'b'],
+        component: () => null,
+        unstable_disableSSR: true,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = (await getConfigs()) as { type: string; noSsr?: boolean }[];
+    const routes = configs.filter((c) => c.type === 'route');
+    expect(routes).toHaveLength(2);
+    for (const route of routes) {
+      expect(route.noSsr).toBe(true);
+    }
+  });
+
+  it('disables SSR on an exactPath static page with slug-looking segments', async () => {
+    createPages(async ({ createPage }) => [
+      createPage({
+        render: 'static',
+        path: '/post/[id]',
+        exactPath: true,
+        component: () => null,
+        unstable_disableSSR: true,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = (await getConfigs()) as { type: string; noSsr?: boolean }[];
+    const route = configs.find((c) => c.type === 'route');
+    expect(route?.noSsr).toBe(true);
+  });
+
+  it('disables SSR on a dynamic wildcard page', async () => {
+    createPages(async ({ createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/files/[...path]',
+        component: () => null,
+        unstable_disableSSR: true,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = (await getConfigs()) as { type: string; noSsr?: boolean }[];
+    const route = configs.find((c) => c.type === 'route');
+    expect(route?.noSsr).toBe(true);
+  });
+
+  it('disables SSR on an exactPath dynamic page with slug-looking segments', async () => {
+    createPages(async ({ createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/post/[id]',
+        exactPath: true,
+        component: () => null,
+        unstable_disableSSR: true,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = (await getConfigs()) as { type: string; noSsr?: boolean }[];
+    const route = configs.find((c) => c.type === 'route');
+    expect(route?.noSsr).toBe(true);
+  });
+
   it('fails if duplicated dynamic paths are registered', async () => {
     createPages(async ({ createPage }) => [
       createPage({
@@ -1471,6 +1952,77 @@ describe('createPages pages and layouts', () => {
     ]);
     const { getConfigs } = injectedFunctions();
     await expect(getConfigs).rejects.toThrowError('Duplicated path: /test');
+  });
+
+  it('fails if canonical and trailing-slash paths override each other', async () => {
+    createPages(async ({ createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/test',
+        component: () => null,
+      }),
+      createPage({
+        render: 'dynamic',
+        path: '/test/' as never,
+        component: () => null,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    await expect(getConfigs).rejects.toThrowError('Duplicated path: /test/');
+  });
+
+  it('fails when a page is registered on a path already used by an api', async () => {
+    createPages(async ({ createPage, createApi }) => [
+      createApi({
+        path: '/test',
+        render: 'static',
+        method: 'GET',
+        handler: async () => new Response('ok'),
+      }),
+      createPage({
+        render: 'dynamic',
+        path: '/test',
+        component: () => null,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    await expect(getConfigs).rejects.toThrowError('Duplicated path: /test');
+  });
+
+  it('fails when an api is registered on a path already used by a page', async () => {
+    createPages(async ({ createPage, createApi }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/test',
+        component: () => null,
+      }),
+      createApi({
+        path: '/test',
+        render: 'static',
+        method: 'GET',
+        handler: async () => new Response('ok'),
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    await expect(getConfigs).rejects.toThrowError('Duplicated api path: /test');
+  });
+
+  it('fails when two apis are registered on the same path', async () => {
+    createPages(async ({ createApi }) => [
+      createApi({
+        path: '/test',
+        render: 'static',
+        method: 'GET',
+        handler: async () => new Response('ok'),
+      }),
+      createApi({
+        path: '/test',
+        render: 'dynamic',
+        handlers: { POST: async () => new Response('ok') },
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    await expect(getConfigs).rejects.toThrowError('Duplicated api path: /test');
   });
 
   it('creates a complex router', async () => {
@@ -2050,6 +2602,88 @@ describe('createPages pages and layouts', () => {
       },
     ]);
   });
+
+  it('rejects createPage calls after the router has been configured', async () => {
+    let savedCreatePage: CreatePage | undefined;
+    createPages(async ({ createPage }) => {
+      savedCreatePage = createPage;
+      return null as never;
+    });
+    const { getConfigs } = injectedFunctions();
+    await getConfigs();
+    expect(() =>
+      savedCreatePage?.({
+        render: 'static',
+        path: '/late',
+        component: () => null,
+      }),
+    ).toThrowError('createPage no longer available');
+  });
+
+  it('rejects createLayout calls after the router has been configured', async () => {
+    let savedCreateLayout: CreateLayout | undefined;
+    createPages(async ({ createLayout }) => {
+      savedCreateLayout = createLayout;
+      return null as never;
+    });
+    const { getConfigs } = injectedFunctions();
+    await getConfigs();
+    expect(() =>
+      savedCreateLayout?.({
+        render: 'static',
+        path: '/late',
+        component: () => null,
+      }),
+    ).toThrowError('createLayout no longer available');
+  });
+
+  it('rejects createApi calls after the router has been configured', async () => {
+    let savedCreateApi: CreateApi | undefined;
+    createPages(async ({ createApi }) => {
+      savedCreateApi = createApi;
+      return null as never;
+    });
+    const { getConfigs } = injectedFunctions();
+    await getConfigs();
+    expect(() =>
+      savedCreateApi?.({
+        path: '/late',
+        render: 'static',
+        method: 'GET',
+        handler: async () => new Response('ok'),
+      }),
+    ).toThrowError('createApi no longer available');
+  });
+
+  it('rejects createSlice calls after the router has been configured', async () => {
+    let savedCreateSlice: CreateSlice | undefined;
+    createPages(async ({ createSlice }) => {
+      savedCreateSlice = createSlice;
+      return null as never;
+    });
+    const { getConfigs } = injectedFunctions();
+    await getConfigs();
+    expect(() =>
+      savedCreateSlice?.({
+        render: 'static',
+        id: 'late',
+        component: () => null,
+      }),
+    ).toThrowError('createSlice no longer available');
+  });
+
+  it('rejects createRoot calls after the router has been configured', async () => {
+    let savedCreateRoot: ((root: unknown) => void) | undefined;
+    createPages(async ({ createRoot }) => {
+      savedCreateRoot = createRoot as never;
+      return null as never;
+    });
+    const { getConfigs } = injectedFunctions();
+    await getConfigs();
+    expect(() =>
+      savedCreateRoot?.({ render: 'static', component: () => null }),
+    ).toThrowError('createRoot no longer available');
+  });
 });
 
 describe('createPages api', () => {
@@ -2115,6 +2749,47 @@ describe('createPages api', () => {
     const text = await res.text();
     expect(text).toEqual('Hello World foo');
     expect(res.status).toEqual(200);
+  });
+
+  it('static api with wildcard passes correct params', async () => {
+    const receivedParams: unknown[] = [];
+    createPages(async ({ createApi }) => [
+      createApi({
+        path: '/test/[...slugs]',
+        render: 'static',
+        method: 'GET',
+        staticPaths: [['a', 'b'], ['c']],
+        handler: async (_req, ctx) => {
+          receivedParams.push((ctx as any).params);
+          return new Response('ok');
+        },
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = Array.from(await getConfigs()) as any[];
+    const apiConfigs = configs.filter((c: any) => c.type === 'api');
+    expect(apiConfigs).toHaveLength(2);
+
+    // Verify paths are all-literal
+    expect(apiConfigs[0]!.path).toEqual([
+      { type: 'literal', name: 'test' },
+      { type: 'literal', name: 'a' },
+      { type: 'literal', name: 'b' },
+    ]);
+    expect(apiConfigs[1]!.path).toEqual([
+      { type: 'literal', name: 'test' },
+      { type: 'literal', name: 'c' },
+    ]);
+
+    // Call handlers and verify params
+    await apiConfigs[0]!.handler(
+      new Request('http://localhost:3000/test/a/b'),
+      { params: {} },
+    );
+    await apiConfigs[1]!.handler(new Request('http://localhost:3000/test/c'), {
+      params: {},
+    });
+    expect(receivedParams).toEqual([{ slugs: ['a', 'b'] }, { slugs: ['c'] }]);
   });
 });
 
@@ -2499,6 +3174,229 @@ describe('createPages - grouped paths', () => {
         slices: [],
       },
     ]);
+  });
+
+  it('uses concrete layout ids for static layout under grouped dynamic segment', async () => {
+    const TestPage = () => null;
+    const TestLayout = ({ children }: PropsWithChildren) => children;
+    createPages(async ({ createPage, createLayout }) => [
+      createLayout({
+        render: 'static',
+        path: '/(group)/[lang]',
+        component: TestLayout,
+      }),
+      createPage({
+        render: 'static',
+        path: '/(group)/[lang]/about',
+        staticPaths: ['en', 'fr'] as const,
+        component: TestPage,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    expect(await getConfigs()).toEqual([
+      {
+        type: 'route',
+        elements: {
+          'layout:/(group)/en': {
+            isStatic: true,
+            renderer: expect.any(Function),
+          },
+          'page:/en/about': { isStatic: true, renderer: expect.any(Function) },
+        },
+        rootElement: { isStatic: true, renderer: expect.any(Function) },
+        routeElement: { isStatic: true, renderer: expect.any(Function) },
+        noSsr: false,
+        path: [
+          { type: 'literal', name: 'en' },
+          { type: 'literal', name: 'about' },
+        ],
+        pathPattern: [
+          { type: 'literal', name: '(group)' },
+          { type: 'group', name: 'lang' },
+          { type: 'literal', name: 'about' },
+        ],
+        isStatic: true,
+        slices: [],
+      },
+      {
+        type: 'route',
+        elements: {
+          'layout:/(group)/fr': {
+            isStatic: true,
+            renderer: expect.any(Function),
+          },
+          'page:/fr/about': { isStatic: true, renderer: expect.any(Function) },
+        },
+        rootElement: { isStatic: true, renderer: expect.any(Function) },
+        routeElement: { isStatic: true, renderer: expect.any(Function) },
+        noSsr: false,
+        path: [
+          { type: 'literal', name: 'fr' },
+          { type: 'literal', name: 'about' },
+        ],
+        pathPattern: [
+          { type: 'literal', name: '(group)' },
+          { type: 'group', name: 'lang' },
+          { type: 'literal', name: 'about' },
+        ],
+        isStatic: true,
+        slices: [],
+      },
+    ]);
+  });
+
+  it('layout renderer passes parent slug props without child slug for dynamic routes', async () => {
+    const TestPage = () => null;
+    const TestLayout = (_props: { children: ReactNode; lang: string }) => null;
+    createPages(async ({ createPage, createLayout }) => [
+      createLayout({
+        render: 'dynamic',
+        path: '/layout-props/[lang]',
+        component: TestLayout,
+      }),
+      createPage({
+        render: 'dynamic',
+        path: '/layout-props/[lang]/[slug]',
+        component: TestPage,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = Array.from(await getConfigs()) as any[];
+    const routeConfig = configs.find(
+      (config) =>
+        config.type === 'route' &&
+        config.path?.[0]?.name === 'layout-props' &&
+        config.path?.[1]?.name === 'lang' &&
+        config.path?.[2]?.name === 'slug',
+    );
+    const element = routeConfig.elements[
+      'layout:/layout-props/[lang]'
+    ].renderer({
+      routePath: '/layout-props/en/post-1',
+      query: undefined,
+    });
+    expect(element.props.lang).toBe('en');
+    expect(element.props.slug).toBeUndefined();
+    expect(element.props.children.type).toBe(Children);
+  });
+
+  it('layout renderer passes grouped parent slug props without child slug for static routes', async () => {
+    const TestPage = () => null;
+    const TestLayout = (_props: {
+      children: ReactNode;
+      lang: string;
+      section: string;
+    }) => null;
+    createPages(async ({ createPage, createLayout }) => [
+      createLayout({
+        render: 'static',
+        path: '/(group)/layout-props/[lang]/[section]',
+        component: TestLayout,
+      }),
+      createPage({
+        render: 'static',
+        path: '/(group)/layout-props/[lang]/[section]/[slug]',
+        staticPaths: [['en', 'docs', 'post-1']] as const,
+        component: TestPage,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = Array.from(await getConfigs()) as any[];
+    const routeConfig = configs.find(
+      (config) =>
+        config.type === 'route' &&
+        config.path?.[0]?.name === 'layout-props' &&
+        config.path?.[1]?.name === 'en' &&
+        config.path?.[2]?.name === 'docs' &&
+        config.path?.[3]?.name === 'post-1',
+    );
+    const element = routeConfig.elements[
+      'layout:/(group)/layout-props/en/docs'
+    ].renderer({
+      routePath: '/layout-props/en/docs/post-1',
+      query: undefined,
+    });
+    expect(element.props.lang).toBe('en');
+    expect(element.props.section).toBe('docs');
+    expect(element.props.slug).toBeUndefined();
+    expect(element.props.children.type).toBe(Children);
+  });
+});
+
+describe('createPages search codec', () => {
+  it('injects parsed props.search and 400s on a malformed query', async () => {
+    type S = { page: number };
+    const codec = {
+      id: 'search-test',
+      parse: (query: string): S => {
+        const v = new URLSearchParams(query).get('page');
+        if (v === 'bad') {
+          throw new Error('invalid');
+        }
+        return { page: Number(v) || 1 };
+      },
+      serialize: (s: S) => `page=${s.page}`,
+    } as const;
+    createPages(async ({ createPage }) => [
+      createPage({
+        render: 'dynamic',
+        path: '/search-test',
+        component: () => null,
+        unstable_searchCodec: codec,
+      }),
+    ]);
+    const { getConfigs } = injectedFunctions();
+    const configs = Array.from(await getConfigs()) as any[];
+    const routeConfig = configs.find(
+      (config) =>
+        config.type === 'route' && config.path?.[0]?.name === 'search-test',
+    );
+    // the codec instance rides the route config; its id feeds the
+    // route -> codec id map (__WAKU_ROUTER_SEARCH_CODECS__) that the client uses
+    // for the search hooks and push/Link
+    expect(routeConfig.searchCodec?.id).toBe('search-test');
+    const pageEl = routeConfig.elements['page:/search-test'];
+    // parsed search is injected from the query
+    expect(
+      pageEl.renderer({ routePath: '/search-test', query: 'page=2' }).props
+        .search,
+    ).toEqual({ page: 2 });
+    // default search when there is no query
+    expect(
+      pageEl.renderer({ routePath: '/search-test', query: undefined }).props
+        .search,
+    ).toEqual({ page: 1 });
+    // a thrown parse becomes a 400
+    let thrown: unknown;
+    try {
+      pageEl.renderer({ routePath: '/search-test', query: 'page=bad' });
+    } catch (e) {
+      thrown = e;
+    }
+    expect(getErrorInfo(thrown)?.status).toBe(400);
+    // the original parse error is preserved as the cause
+    expect((thrown as { cause?: Error }).cause?.message).toBe('invalid');
+  });
+
+  it('rejects unstable_searchCodec on a static route', async () => {
+    const codec = {
+      id: 'static-codec',
+      parse: () => ({}),
+      serialize: () => '',
+    } as const;
+    createPages(
+      async ({ createPage }) =>
+        [
+          createPage({
+            render: 'static',
+            path: '/static-search',
+            component: () => null,
+            unstable_searchCodec: codec,
+          }),
+        ] as never,
+    );
+    const { getConfigs } = injectedFunctions();
+    await expect(getConfigs()).rejects.toThrow(/static route/);
   });
 });
 

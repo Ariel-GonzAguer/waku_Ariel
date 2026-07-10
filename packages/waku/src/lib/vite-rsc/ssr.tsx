@@ -1,13 +1,29 @@
 import { type ReactNode, captureOwnerStack, use } from 'react';
-import { createFromReadableStream } from '@vitejs/plugin-rsc/ssr';
+import { createFromReadableStream as createFromReadableStreamBase } from '@vitejs/plugin-rsc/ssr';
 import type { ReactFormState } from 'react-dom/client';
 import { renderToReadableStream } from 'react-dom/server.edge';
 import { injectRSCPayload } from 'rsc-html-stream/server';
-import fallbackHtml from 'virtual:vite-rsc-waku/fallback-html';
+import htmlShell from 'virtual:vite-rsc-waku/html-shell';
 import { INTERNAL_ServerRoot } from '../../minimal/client.js';
 import { getErrorInfo } from '../utils/custom-errors.js';
+import { sanitizeLog } from '../utils/log.js';
 import { getBootstrapPreamble } from '../utils/ssr.js';
 import { batchReadableStream } from '../utils/stream.js';
+
+function createFromReadableStream<T>(
+  stream: ReadableStream<Uint8Array>,
+): Promise<T> {
+  // DEV: hold the stream ~5s so React's late debug-channel chunks settle before close. https://github.com/wakujs/waku/pull/2154
+  return createFromReadableStreamBase<T>(
+    import.meta.env.DEV
+      ? stream.pipeThrough(
+          new TransformStream({
+            flush: () => new Promise((r) => setTimeout(r, 5000)),
+          }),
+        )
+      : stream,
+  );
+}
 
 type RenderHtmlStream = (
   rscStream: ReadableStream<Uint8Array>,
@@ -17,6 +33,7 @@ type RenderHtmlStream = (
     formState: ReactFormState | undefined;
     nonce: string | undefined;
     extraScriptContent: string | undefined;
+    debugId: string | undefined;
   },
 ) => Promise<{ stream: ReadableStream; status: number | undefined }>;
 
@@ -54,14 +71,14 @@ export const renderHtmlStream: RenderHtmlStream = async (
 
   // render html
   const bootstrapScriptContent = await loadBootstrapScriptContent();
-  let htmlStream: ReadableStream;
+  let htmlStream: Awaited<ReturnType<typeof renderToReadableStream>>;
   let status: number | undefined;
   try {
     htmlStream = await renderToReadableStream(<SsrRoot />, {
       bootstrapScriptContent:
         getBootstrapPreamble({
-          rscPath: options.rscPath || '',
           hydrate: true,
+          debugId: options.debugId,
         }) +
         bootstrapScriptContent +
         (options.extraScriptContent || ''),
@@ -74,7 +91,12 @@ export const renderHtmlStream: RenderHtmlStream = async (
         ) {
           return e.digest;
         }
-        console.error('[SSR Error]', captureOwnerStack?.() || '', '\n', e);
+        console.error(
+          '[SSR Error]',
+          sanitizeLog(captureOwnerStack?.() || ''),
+          '\n',
+          sanitizeLog(e),
+        );
       },
       ...(options.nonce ? { nonce: options.nonce } : {}),
       ...(options.formState ? { formState: options.formState } : {}),
@@ -95,7 +117,6 @@ export const renderHtmlStream: RenderHtmlStream = async (
     htmlStream = await renderToReadableStream(ssrErrorRoot, {
       bootstrapScriptContent:
         getBootstrapPreamble({
-          rscPath: options.rscPath || '',
           hydrate: false,
         }) +
         bootstrapScriptContent +
@@ -103,8 +124,7 @@ export const renderHtmlStream: RenderHtmlStream = async (
       ...(options.nonce ? { nonce: options.nonce } : {}),
     });
   }
-  let responseStream: ReadableStream<Uint8Array> = htmlStream;
-  responseStream = responseStream.pipeThrough(
+  const responseStream: ReadableStream<Uint8Array> = htmlStream.pipeThrough(
     injectRSCPayload(
       batchReadableStream(stream2),
       options.nonce ? { nonce: options.nonce } : {},
@@ -116,7 +136,7 @@ export const renderHtmlStream: RenderHtmlStream = async (
 
 export async function renderHtmlFallback() {
   const bootstrapScriptContent = await loadBootstrapScriptContent();
-  const html = fallbackHtml.replace(
+  const html = htmlShell.replace(
     '</body>',
     () => `<script>${bootstrapScriptContent}</script></body>`,
   );

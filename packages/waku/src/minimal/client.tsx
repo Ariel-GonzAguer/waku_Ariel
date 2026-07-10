@@ -12,7 +12,31 @@ import {
 import type { ReactNode } from 'react';
 import RSDWClient from 'react-server-dom-webpack/client';
 import { createCustomError } from '../lib/utils/custom-errors.js';
+import {
+  ETAGS_HEADER,
+  ETAG_ID_PREFIX,
+  IMMUTABLE_ETAG,
+  isValidEtag,
+  serializeClientEtags,
+} from '../lib/utils/etags.js';
+import type { Etags } from '../lib/utils/etags.js';
+import { consumeInitialRscEntry } from '../lib/utils/initial-rsc.js';
+import { setupDebugChannel } from '../lib/utils/react-debug-channel.js';
 import { encodeFuncId, encodeRscPath } from '../lib/utils/rsc-path.js';
+import {
+  CACHED_ETAGS,
+  CALL_SERVER_ELEMENTS_LISTENERS,
+  ENTRY,
+  FETCH_ENHANCERS,
+  FETCH_RSC_INPUT_TRANSFORMERS,
+  SET_ELEMENTS,
+  fetchRscStore,
+} from './client-utils/fetch-store.js';
+import type {
+  FetchEnhancer,
+  FetchRscInputTransformer,
+  SetElements,
+} from './client-utils/fetch-store.js';
 
 const { createFromFetch, encodeReply, createTemporaryReferenceSet } =
   RSDWClient;
@@ -27,8 +51,8 @@ const DEFAULT_HTML_HEAD = [
   <meta name="generator" content="Waku" key="generator" />,
 ];
 
-const BASE_RSC_PATH = `${import.meta.env?.WAKU_CONFIG_BASE_PATH}${
-  import.meta.env?.WAKU_CONFIG_RSC_BASE
+const BASE_RSC_PATH = `${import.meta.env?.WAKU_CONFIG_BASE_PATH ?? '/'}${
+  import.meta.env?.WAKU_CONFIG_RSC_BASE ?? 'RSC'
 }/`;
 
 const checkStatus = async (
@@ -51,11 +75,32 @@ const checkStatus = async (
 
 type Elements = Record<string, unknown>;
 
-// TODO(daishi) do we still this?
-const getCached = <T,>(c: () => T, m: WeakMap<object, T>, k: object): T =>
+const collectCachedEtags = (elements: Elements): Etags => {
+  const etags: Etags = {};
+  for (const [key, value] of Object.entries(elements)) {
+    if (key.startsWith(ETAG_ID_PREFIX) && isValidEtag(value)) {
+      etags[key.slice(ETAG_ID_PREFIX.length)] = value;
+    }
+  }
+  return etags;
+};
+
+const updateCachedEtags = (elements: Elements): void => {
+  fetchRscStore[CACHED_ETAGS] = collectCachedEtags(elements);
+};
+
+export const unstable_isImmutableElement = (
+  elements: Elements,
+  slotId: string,
+): boolean => elements[ETAG_ID_PREFIX + slotId] === IMMUTABLE_ETAG;
+
+const getCached = <T,>(c: () => T, m: WeakMap<WeakKey, T>, k: object): T =>
   (m.has(k) ? m : m.set(k, c())).get(k) as T;
 
-const cache1 = new WeakMap();
+const resolvedMergeResults = new WeakMap<Promise<Elements>, Elements>();
+const swrMergeSources = new WeakMap<Promise<Elements>, Promise<Elements>>();
+
+const mergeCache = new WeakMap();
 const mergeElementsPromise = (
   a: Promise<Elements>,
   b: Promise<Elements> | Elements,
@@ -66,73 +111,191 @@ const mergeElementsPromise = (
       delete nextElements._value;
       return nextElements;
     });
-  const cache2 = getCached(() => new WeakMap(), cache1, a);
+  const cache2 = getCached(() => new WeakMap(), mergeCache, a);
   return getCached(getResult, cache2, b);
 };
 
-type SetElements = (
-  updater: (prev: Promise<Elements>) => Promise<Elements>,
-) => void;
+const slotIdOf = (key: string) =>
+  key.startsWith(ETAG_ID_PREFIX) ? key.slice(ETAG_ID_PREFIX.length) : key;
 
-const ENTRY = 'e';
-const SET_ELEMENTS = 's';
-const FETCH_FN = 'f';
-const FETCH_RSC_INPUT_TRANSFORMERS = 't';
-const CALL_SERVER_ELEMENTS_LISTENERS = 'l';
-
-type TransformFetchRscInput = (
-  rscPath: string,
-  rscParams: unknown,
-  prefetchOnly: boolean,
-) => readonly [rscPath: string, rscParams: unknown, prefetchOnly: boolean];
-type FetchRscInputTransformers = Set<TransformFetchRscInput>;
-
-type CallServerElementsListeners = Set<(elements: Elements) => void>;
-
-type FetchRscInternal = {
-  (
-    fetchRscStore: FetchRscStore,
-    rscPath: string,
-    rscParams: unknown,
-    prefetchOnly: false,
-  ): Promise<Elements>;
-  (
-    fetchRscStore: FetchRscStore,
-    rscPath: string,
-    rscParams: unknown,
-    prefetchOnly: true,
-  ): void;
+const swrCache = new WeakMap();
+const swrElementsPromise = (
+  a: Promise<Elements>,
+  b: Promise<Elements>,
+  pin: (key: string) => boolean,
+  base?: Elements,
+): Promise<Elements> => {
+  const getResult = () => {
+    const result: Promise<Elements> = Promise.resolve(a).then((aRes) => {
+      const holeFor = (key: string) =>
+        b.then((bRes) =>
+          key in bRes ? bRes[key] : base && key in base ? base[key] : aRes[key],
+        );
+      const nextElements: Elements = {};
+      for (const key of Object.keys(aRes)) {
+        if (key === '_value') {
+          continue;
+        }
+        // an _etag:<slot> key follows its slot's swr-ness, not its own
+        nextElements[key] = pin(slotIdOf(key)) ? aRes[key] : holeFor(key);
+      }
+      if (base) {
+        for (const key of Object.keys(base)) {
+          if (key === '_value' || key in nextElements) {
+            continue;
+          }
+          // pin only what the base proves immutable; pinning a mutable
+          // base key would eagerly serve possibly-stale content
+          if (unstable_isImmutableElement(base, slotIdOf(key))) {
+            nextElements[key] = base[key];
+          } else {
+            nextElements[key] = holeFor(key);
+          }
+        }
+      }
+      resolvedMergeResults.set(result, nextElements);
+      return nextElements;
+    });
+    return result;
+  };
+  const cache2 = getCached(() => new WeakMap(), swrCache, a);
+  const result = getCached(getResult, cache2, b);
+  swrMergeSources.set(result, b);
+  return result;
 };
 
-type FetchRscStore = {
-  [ENTRY]?: [
-    rscPath: string,
-    rscParams: unknown,
-    elementsPromise: Promise<Elements>,
-  ];
-  [SET_ELEMENTS]?: SetElements;
-  [FETCH_FN]?: typeof fetch;
-  [FETCH_RSC_INPUT_TRANSFORMERS]?: FetchRscInputTransformers;
-  [CALL_SERVER_ELEMENTS_LISTENERS]?: CallServerElementsListeners;
+const swrNewKeysCache = new WeakMap();
+const swrNewKeysElementsPromise = (
+  prev: Promise<Elements>,
+  b: Promise<Elements>,
+  bRes: Elements,
+): Promise<Elements> => {
+  if (swrMergeSources.get(prev) !== b) {
+    return prev;
+  }
+  const prevRes = resolvedMergeResults.get(prev);
+  if (
+    prevRes &&
+    !Object.keys(bRes).some((key) => key !== '_value' && !(key in prevRes))
+  ) {
+    return prev;
+  }
+  const getResult = () =>
+    Promise.resolve(prev).then((prevRes) => {
+      const newKeys = Object.keys(bRes).filter(
+        (key) => key !== '_value' && !(key in prevRes),
+      );
+      if (!newKeys.length) {
+        return prevRes;
+      }
+      const nextElements = { ...prevRes };
+      for (const key of newKeys) {
+        nextElements[key] = bRes[key];
+      }
+      return nextElements;
+    });
+  const cache2 = getCached(() => new WeakMap(), swrNewKeysCache, prev);
+  return getCached(getResult, cache2, bRes);
 };
 
-const defaultFetchRscStore: FetchRscStore = {};
+type FetchRscOptions = {
+  signal?: AbortSignal;
+  onBuildIdMismatch?: () => void;
+};
 
-// TODO: This does't feel like an ideal solution.
-type PrefetchedEntry =
-  | Promise<Response> // from html
-  | [
-      responsePromise: Promise<Response>,
-      rscParams?: unknown,
-      temporaryReferences?: ReturnType<typeof createTemporaryReferenceSet>,
-    ]; // from prefetch
+type Refetch = (
+  rscPath: string,
+  rscParams?: unknown,
+  options?: FetchRscOptions & {
+    unstable_prefetched?: Elements | Promise<Elements>;
+    unstable_swr?: {
+      pin: (key: string) => boolean;
+      base?: Elements;
+    };
+  },
+) => Promise<Elements>;
 
-const fetchRscInternal: FetchRscInternal = (
-  fetchRscStore: FetchRscStore,
+const getFetchFn = (): typeof fetch => {
+  let fetchFn = fetch;
+  const enhancers = fetchRscStore[FETCH_ENHANCERS];
+  if (enhancers) {
+    for (const enhance of enhancers) {
+      fetchFn = enhance(fetchFn);
+    }
+  }
+  return fetchFn;
+};
+
+const getSetElements = (): SetElements => {
+  const setElements = fetchRscStore[SET_ELEMENTS];
+  if (!setElements) {
+    throw new Error('Missing Root component');
+  }
+  return setElements;
+};
+
+const requestRsc = (
+  fetchFn: typeof fetch,
   rscPath: string,
   rscParams: unknown,
-  prefetchOnly: boolean,
+  temporaryReferences: ReturnType<typeof createTemporaryReferenceSet>,
+  signal: AbortSignal | undefined,
+): Promise<Response> => {
+  const url = BASE_RSC_PATH + encodeRscPath(rscPath);
+  const init: RequestInit = {
+    headers: {
+      [ETAGS_HEADER]: serializeClientEtags(fetchRscStore[CACHED_ETAGS] ?? {}),
+    },
+  };
+  if (signal) {
+    init.signal = signal;
+  }
+  if (rscParams === undefined) {
+    return fetchFn(url, init);
+  }
+  if (rscParams instanceof URLSearchParams) {
+    return fetchFn(url + '?' + rscParams, init);
+  }
+  return encodeReply(rscParams, { temporaryReferences }).then((body) =>
+    fetchFn(url, { ...init, method: 'POST', body }),
+  );
+};
+
+const decodeRsc = (
+  responsePromise: Promise<Response>,
+  temporaryReferences: ReturnType<typeof createTemporaryReferenceSet>,
+  debugChannel:
+    ReturnType<typeof setupDebugChannel>['debugChannel'] | undefined,
+): Promise<Elements> =>
+  createFromFetch<Elements>(checkStatus(responsePromise), {
+    callServer: (funcId: string, args: unknown[]) =>
+      unstable_callServerRsc(funcId, args),
+    debugChannel,
+    temporaryReferences,
+  });
+
+const reloadOnBuildIdMismatch = (
+  elements: Promise<Elements>,
+  onBuildIdMismatch: (() => void) | undefined,
 ) => {
+  if (!import.meta.env?.WAKU_BUILD_ID) {
+    return;
+  }
+  Promise.resolve(elements).then(
+    (data) => {
+      if (data._buildId !== import.meta.env.WAKU_BUILD_ID) {
+        (onBuildIdMismatch ?? (() => window.location.reload()))();
+      }
+    },
+    () => {},
+  );
+};
+
+const applyInputTransformers = (
+  rscPath: string,
+  rscParams: unknown,
+  prefetchOnly: boolean,
+): readonly [rscPath: string, rscParams: unknown, prefetchOnly: boolean] => {
   const fetchRscInputTransformers = fetchRscStore[FETCH_RSC_INPUT_TRANSFORMERS];
   if (fetchRscInputTransformers) {
     for (const transformFetchRscInput of fetchRscInputTransformers) {
@@ -143,44 +306,38 @@ const fetchRscInternal: FetchRscInternal = (
       );
     }
   }
-  const fetchFn = fetchRscStore[FETCH_FN] || fetch;
-  const prefetched: Record<string, PrefetchedEntry> = ((
-    globalThis as any
-  ).__WAKU_PREFETCHED__ ||= {});
-  let prefetchedEntry = prefetchOnly ? undefined : prefetched[rscPath];
-  delete prefetched[rscPath];
-  if (prefetchedEntry) {
-    if (Array.isArray(prefetchedEntry)) {
-      if (prefetchedEntry[1] !== rscParams) {
-        prefetchedEntry = undefined;
-      }
-    } else {
-      // We don't check rscParams for the initial hydration
-      // It's limited and may result in a wrong result. FIXME
-      prefetchedEntry = [prefetchedEntry];
-    }
-  }
-  const temporaryReferences =
-    prefetchedEntry?.[2] || createTemporaryReferenceSet();
-  const url = BASE_RSC_PATH + encodeRscPath(rscPath);
-  const responsePromise = prefetchedEntry
-    ? prefetchedEntry[0]
-    : rscParams === undefined
-      ? fetchFn(url)
-      : rscParams instanceof URLSearchParams
-        ? fetchFn(url + '?' + rscParams)
-        : encodeReply(rscParams, { temporaryReferences }).then((body) =>
-            fetchFn(url, { method: 'POST', body }),
-          );
-  if (prefetchOnly) {
-    prefetched[rscPath] = [responsePromise, rscParams, temporaryReferences];
-    return undefined as never;
-  }
-  return createFromFetch<Elements>(checkStatus(responsePromise), {
-    callServer: (funcId: string, args: unknown[]) =>
-      unstable_callServerRsc(funcId, args, () => fetchRscStore),
+  return [rscPath, rscParams, prefetchOnly];
+};
+
+const fetchRscElements = (
+  rscPath: string,
+  rscParams: unknown,
+  options: FetchRscOptions | undefined,
+): Promise<Elements> => {
+  [rscPath, rscParams] = applyInputTransformers(rscPath, rscParams, false);
+  const initial = consumeInitialRscEntry();
+  const baseFetchFn = getFetchFn();
+  const debug = import.meta.hot
+    ? setupDebugChannel(baseFetchFn, !!initial, initial?.debugId)
+    : undefined;
+  const fetchFn = debug?.fetchFn || baseFetchFn;
+  const temporaryReferences = createTemporaryReferenceSet();
+  const responsePromise = initial
+    ? initial.response
+    : requestRsc(
+        fetchFn,
+        rscPath,
+        rscParams,
+        temporaryReferences,
+        options?.signal,
+      );
+  const elements = decodeRsc(
+    responsePromise,
     temporaryReferences,
-  });
+    debug?.debugChannel,
+  );
+  reloadOnBuildIdMismatch(elements, options?.onBuildIdMismatch);
+  return elements;
 };
 
 /**
@@ -190,22 +347,19 @@ const fetchRscInternal: FetchRscInternal = (
 export const unstable_callServerRsc = async (
   funcId: string,
   args: unknown[],
-  enhanceFetchRscStore: (s: FetchRscStore) => FetchRscStore = (s) => s,
 ) => {
-  const fetchRscStore = enhanceFetchRscStore(defaultFetchRscStore);
-  const setElements = fetchRscStore[SET_ELEMENTS]!;
-  const callServerElementsListeners =
-    fetchRscStore[CALL_SERVER_ELEMENTS_LISTENERS];
   const rscPath = encodeFuncId(funcId);
   const rscParams =
     args.length === 1 && args[0] instanceof URLSearchParams ? args[0] : args;
-  const { _value: value, ...data } = await fetchRscInternal(
-    fetchRscStore,
+  const { _value: value, ...data } = await fetchRscElements(
     rscPath,
     rscParams,
-    false,
+    undefined,
   );
   if (Object.keys(data).length) {
+    const setElements = getSetElements();
+    const callServerElementsListeners =
+      fetchRscStore[CALL_SERVER_ELEMENTS_LISTENERS];
     startTransition(() => {
       callServerElementsListeners?.forEach((listener) => {
         listener(data);
@@ -217,8 +371,12 @@ export const unstable_callServerRsc = async (
 };
 
 type Unregister = () => void;
+
+/**
+ * Register a listener that runs when a server action returns new elements.
+ * Returns a function that unregisters the listener.
+ */
 export const unstable_registerCallServerElementsListener = (
-  fetchRscStore: FetchRscStore,
   listener: (elements: Elements) => void,
 ): Unregister => {
   const callServerElementsListeners = (fetchRscStore[
@@ -230,150 +388,189 @@ export const unstable_registerCallServerElementsListener = (
   };
 };
 
-export const unstable_registerFetchRscInputTransformer = (
-  fetchRscStore: FetchRscStore,
-  transformFetchRscInput: TransformFetchRscInput,
+/**
+ * Register a fetch enhancer applied to every RSC request (e.g. to add headers).
+ * Enhancers are composed in registration order. Returns a function that
+ * unregisters the enhancer.
+ */
+export const unstable_registerFetchEnhancer = (
+  enhance: FetchEnhancer,
 ): Unregister => {
-  const fetchRscInputTransformers =
-    fetchRscStore[FETCH_RSC_INPUT_TRANSFORMERS] ||
-    (fetchRscStore[FETCH_RSC_INPUT_TRANSFORMERS] = new Set());
+  const fetchEnhancers = (fetchRscStore[FETCH_ENHANCERS] ||= new Set());
+  fetchEnhancers.add(enhance);
+  return () => {
+    fetchEnhancers.delete(enhance);
+  };
+};
+
+/**
+ * Register a transformer that rewrites the RSC fetch input
+ * (`rscPath`, `rscParams`, `prefetchOnly`) before each request. Returns a
+ * function that unregisters the transformer.
+ */
+export const unstable_registerFetchRscInputTransformer = (
+  transformFetchRscInput: FetchRscInputTransformer,
+): Unregister => {
+  const fetchRscInputTransformers = (fetchRscStore[
+    FETCH_RSC_INPUT_TRANSFORMERS
+  ] ||= new Set());
   fetchRscInputTransformers.add(transformFetchRscInput);
   return () => {
     fetchRscInputTransformers.delete(transformFetchRscInput);
   };
 };
 
+export const unstable_upsertRscReloadListener = (
+  previous: (() => void) | undefined,
+  listener: () => void,
+): void => {
+  globalThis.__WAKU_RSC_RELOAD_LISTENERS__ ||= [];
+  const index = previous
+    ? globalThis.__WAKU_RSC_RELOAD_LISTENERS__.indexOf(previous)
+    : -1;
+  if (index !== -1) {
+    globalThis.__WAKU_RSC_RELOAD_LISTENERS__.splice(index, 1, listener);
+  } else {
+    globalThis.__WAKU_RSC_RELOAD_LISTENERS__.push(listener);
+  }
+};
+
+const registerHmrRefetch = (refetch: () => void) => {
+  const reload = () => {
+    fetchRscStore[CACHED_ETAGS] = {};
+    refetch();
+  };
+  unstable_upsertRscReloadListener(globalThis.__WAKU_REFETCH_RSC__, reload);
+  globalThis.__WAKU_REFETCH_RSC__ = reload;
+};
+
+/** Fetch elements for an RSC path, reusing a cached or prefetched result. */
 export const unstable_fetchRsc = (
   rscPath: string,
   rscParams?: unknown,
-  enhanceFetchRscStore: (s: FetchRscStore) => FetchRscStore = (s) => s,
+  options?: FetchRscOptions,
 ): Promise<Elements> => {
-  const fetchRscStore = enhanceFetchRscStore(defaultFetchRscStore);
   if (import.meta.hot) {
-    const refetchRsc = () => {
+    registerHmrRefetch(() => {
       delete fetchRscStore[ENTRY];
-      const data = unstable_fetchRsc(rscPath, rscParams, enhanceFetchRscStore);
-      fetchRscStore[SET_ELEMENTS]!(() => data);
-    };
-    globalThis.__WAKU_RSC_RELOAD_LISTENERS__ ||= [];
-    const index = globalThis.__WAKU_RSC_RELOAD_LISTENERS__.indexOf(
-      globalThis.__WAKU_REFETCH_RSC__!,
-    );
-    if (index !== -1) {
-      globalThis.__WAKU_RSC_RELOAD_LISTENERS__.splice(index, 1, refetchRsc);
-    } else {
-      globalThis.__WAKU_RSC_RELOAD_LISTENERS__.push(refetchRsc);
-    }
-    globalThis.__WAKU_REFETCH_RSC__ = refetchRsc;
+      const data = unstable_fetchRsc(rscPath, rscParams, options);
+      getSetElements()(() => data);
+    });
   }
-
   const entry = fetchRscStore[ENTRY];
   if (entry && entry[0] === rscPath && entry[1] === rscParams) {
     return entry[2];
   }
-  const data = fetchRscInternal(fetchRscStore, rscPath, rscParams, false);
+  const data = fetchRscElements(rscPath, rscParams, options);
   fetchRscStore[ENTRY] = [rscPath, rscParams, data];
   return data;
 };
 
+/**
+ * Fetch + decode a route's elements; the caller (the router) holds the result.
+ */
 export const unstable_prefetchRsc = (
   rscPath: string,
   rscParams?: unknown,
-  enhanceFetchRscStore: (s: FetchRscStore) => FetchRscStore = (s) => s,
-): void => {
-  const fetchRscStore = enhanceFetchRscStore(defaultFetchRscStore);
-  const prefetched: Record<string, PrefetchedEntry> = ((
-    globalThis as any
-  ).__WAKU_PREFETCHED__ ||= {});
-  const prefetchedEntry = prefetched[rscPath];
-  if (Array.isArray(prefetchedEntry) && prefetchedEntry[1] === rscParams) {
-    return; // already prefetched
-  }
-  fetchRscInternal(fetchRscStore, rscPath, rscParams, true);
+): Promise<Elements> => {
+  // Transformers must be prefetchOnly-agnostic (prefetches reused as navs).
+  [rscPath, rscParams] = applyInputTransformers(rscPath, rscParams, true);
+  const temporaryReferences = createTemporaryReferenceSet();
+  const responsePromise = requestRsc(
+    getFetchFn(),
+    rscPath,
+    rscParams,
+    temporaryReferences,
+    undefined,
+  );
+  return decodeRsc(responsePromise, temporaryReferences, undefined);
 };
 
-export const unstable_withEnhanceFetchFn =
-  (enhanceFetchFn: (fn: typeof fetch) => typeof fetch) =>
-  (fetchRscStore: FetchRscStore): FetchRscStore => ({
-    ...fetchRscStore,
-    [FETCH_FN]: enhanceFetchFn(fetchRscStore[FETCH_FN] || fetch),
-  });
-
-const RefetchContext = createContext<
-  (
-    rscPath: string,
-    rscParams?: unknown,
-    enhanceFetchRscStore?: (c: FetchRscStore) => FetchRscStore,
-  ) => Promise<Elements>
->(() => {
+const RefetchContext = createContext<Refetch>(() => {
   throw new Error('Missing Root component');
 });
 const ElementsContext = createContext<Promise<Elements> | null>(null);
-const FetchRscStoreContext = createContext<FetchRscStore | null>(null);
 
-export const useFetchRscStore_UNSTABLE = () => {
-  const fetchRscStore = use(FetchRscStoreContext);
-  if (!fetchRscStore) {
-    throw new Error('Missing Root component');
-  }
-  return fetchRscStore;
-};
-
+/**
+ * Client root. Seeds the initial elements, bridges the store to React state,
+ * and provides the elements to `Slot` descendants.
+ *
+ * This API is technically unstable and may change or be removed,
+ * even though it does not carry the `unstable_` prefix.
+ */
 export const Root = ({
   initialRscPath,
   initialRscParams,
-  fetchRscStore = defaultFetchRscStore,
   children,
 }: {
   initialRscPath?: string;
   initialRscParams?: unknown;
-  fetchRscStore?: FetchRscStore | undefined;
   children: ReactNode;
 }) => {
   const [elements, setElements] = useState(() =>
-    unstable_fetchRsc(
-      initialRscPath || '',
-      initialRscParams,
-      () => fetchRscStore,
-    ),
+    unstable_fetchRsc(initialRscPath || '', initialRscParams),
   );
   useEffect(() => {
     fetchRscStore[SET_ELEMENTS] = setElements;
-  }, [fetchRscStore]);
-  const refetch = useCallback(
-    async (
-      rscPath: string,
-      rscParams?: unknown,
-      enhanceFetchRscStore: (s: FetchRscStore) => FetchRscStore = (s) => s,
-    ) => {
-      // clear cache entry before fetching
-      delete fetchRscStore[ENTRY]; // use non-enhanced store
-      const data = unstable_fetchRsc(rscPath, rscParams, () =>
-        enhanceFetchRscStore(fetchRscStore),
+  }, []);
+  useEffect(() => {
+    elements.then(updateCachedEtags, () => {});
+  }, [elements]);
+  const refetch = useCallback<Refetch>(async (rscPath, rscParams, options) => {
+    const { unstable_prefetched: prefetched, unstable_swr: swr } =
+      options ?? {};
+    delete fetchRscStore[ENTRY];
+    let data: Promise<Elements>;
+    if (prefetched) {
+      data = Promise.resolve(prefetched);
+      reloadOnBuildIdMismatch(data, options?.onBuildIdMismatch);
+    } else {
+      if (swr?.base) {
+        fetchRscStore[CACHED_ETAGS] = {
+          ...fetchRscStore[CACHED_ETAGS],
+          ...collectCachedEtags(swr.base),
+        };
+      }
+      data = unstable_fetchRsc(rscPath, rscParams, options);
+    }
+    const dataWithoutErrors = Promise.resolve(data).catch(() => ({}));
+    if (swr) {
+      setElements((prev) =>
+        swrElementsPromise(prev, dataWithoutErrors, swr.pin, swr.base),
       );
-      const dataWithoutErrors = Promise.resolve(data).catch(() => ({}));
-      setElements((prev) => mergeElementsPromise(prev, dataWithoutErrors));
-      return data;
-    },
-    [fetchRscStore],
-  );
+      return Promise.resolve(data).then((resolved) => {
+        setElements((prev) =>
+          swrNewKeysElementsPromise(prev, dataWithoutErrors, resolved),
+        );
+        return resolved;
+      });
+    }
+    setElements((prev) => mergeElementsPromise(prev, dataWithoutErrors));
+    return data;
+  }, []);
   return (
-    <FetchRscStoreContext value={fetchRscStore}>
-      <RefetchContext value={refetch}>
-        <ElementsContext value={elements}>
-          {DEFAULT_HTML_HEAD}
-          {children}
-        </ElementsContext>
-      </RefetchContext>
-    </FetchRscStoreContext>
+    <RefetchContext value={refetch}>
+      <ElementsContext value={elements}>
+        {DEFAULT_HTML_HEAD}
+        {children}
+      </ElementsContext>
+    </RefetchContext>
   );
 };
 
+/**
+ * This API is technically unstable and may change or be removed,
+ * even though it does not carry the `unstable_` prefix.
+ */
 export const useRefetch = () => use(RefetchContext);
 
 const ChildrenContext = createContext<ReactNode>(undefined);
 const ChildrenContextProvider = memo(ChildrenContext);
 
+/**
+ * This API is technically unstable and may change or be removed,
+ * even though it does not carry the `unstable_` prefix.
+ */
 export const Children = () => use(ChildrenContext);
 
 export const useElementsPromise_UNSTABLE = () => {
@@ -397,6 +594,9 @@ export const useElementsPromise_UNSTABLE = () => {
  * ```
  *   <Root><Slot id="foo" /><Slot id="bar" /></Root>
  * ```
+ *
+ * This API is technically unstable and may change or be removed,
+ * even though it does not carry the `unstable_` prefix.
  */
 export const Slot = ({
   id,
@@ -433,8 +633,18 @@ export const INTERNAL_ServerRoot = ({
   elementsPromise: Promise<Elements>;
   children: ReactNode;
 }) => (
-  <ElementsContext value={elementsPromise}>
-    {DEFAULT_HTML_HEAD}
-    {children}
-  </ElementsContext>
+  <RefetchContext value={async () => ({})}>
+    <ElementsContext value={elementsPromise}>
+      {DEFAULT_HTML_HEAD}
+      {children}
+    </ElementsContext>
+  </RefetchContext>
 );
+
+// Expose internal APIs
+// Subject to change without notice
+export {
+  addBase as unstable_addBase,
+  removeBase as unstable_removeBase,
+} from '../lib/utils/path.js';
+export { getErrorInfo as unstable_getErrorInfo } from '../lib/utils/custom-errors.js';

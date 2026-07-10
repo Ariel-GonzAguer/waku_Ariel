@@ -10,9 +10,8 @@ import {
 import { buildMetadata } from 'virtual:vite-rsc-waku/build-metadata';
 import { config, isBuild } from 'virtual:vite-rsc-waku/config';
 import notFoundHtml from 'virtual:vite-rsc-waku/not-found';
-import { INTERNAL_setAllEnv } from '../../server.js';
 import { BUILD_METADATA_FILE, DIST_PUBLIC, DIST_SERVER } from '../constants.js';
-import { INTERNAL_runWithContext } from '../context.js';
+import { setAllEnv } from '../env.js';
 import type {
   Unstable_CreateServerEntryAdapter as CreateServerEntryAdapter,
   Unstable_HandleBuild as HandleBuild,
@@ -21,7 +20,9 @@ import type {
   Unstable_ProcessRequest as ProcessRequest,
 } from '../types.js';
 import { getErrorInfo } from '../utils/custom-errors.js';
-import { joinPath } from '../utils/path.js';
+import { sanitizeLog } from '../utils/log.js';
+import { addBase, joinPath } from '../utils/path.js';
+import { DEBUG_ID_HEADER } from '../utils/react-debug-channel.js';
 import { createRenderUtils } from '../utils/render.js';
 import { getInput } from '../utils/request.js';
 import { encodeRscPath } from '../utils/rsc-path.js';
@@ -50,11 +51,23 @@ const toProcessRequest =
       loadServerAction,
     );
 
+    const debugId =
+      (import.meta.env.DEV && req.headers.get(DEBUG_ID_HEADER.toLowerCase())) ||
+      undefined;
+    const debugChannels = globalThis.__WAKU_DEBUG_CHANNELS__;
+    const debugChannel = debugId ? debugChannels?.get(debugId) : undefined;
+    if (debugId) {
+      debugChannels?.delete(debugId);
+    }
+
     const renderUtils = createRenderUtils(
       temporaryReferences,
       renderToReadableStream,
       createFromReadableStream,
       loadSsrEntryModule,
+      import.meta.env.WAKU_BUILD_ID ?? '',
+      debugChannel,
+      debugId,
     );
 
     let res: Awaited<ReturnType<typeof handleRequest>>;
@@ -66,12 +79,17 @@ const toProcessRequest =
     } catch (e) {
       const info = getErrorInfo(e);
       const status = info?.status || 500;
-      const body = stringToStream(
-        (e as { message?: string } | undefined)?.message || String(e),
-      );
+      let message: string;
+      if (info) {
+        message = (e as { message?: string } | undefined)?.message || String(e);
+      } else {
+        console.warn(sanitizeLog(e));
+        message = 'Internal Server Error';
+      }
+      const body = stringToStream(message);
       const headers: { location?: string } = {};
       if (info?.location) {
-        headers.location = info.location;
+        headers.location = addBase(info.location, config.basePath);
       }
       return new Response(body, { status, headers });
     }
@@ -96,12 +114,13 @@ const toProcessRequest =
 
 const toProcessBuild =
   (handleBuild: HandleBuild): ProcessBuild =>
-  async ({ emitFile }) => {
+  async ({ emitFile, unstable_registerPrunableFile }) => {
     const renderUtils = createRenderUtils(
       undefined,
       renderToReadableStream,
       createFromReadableStream,
       loadSsrEntryModule,
+      import.meta.env.WAKU_BUILD_ID ?? '',
     );
 
     let fallbackHtml: string | undefined;
@@ -113,7 +132,13 @@ const toProcessBuild =
       return fallbackHtml;
     };
 
-    const buildMetadata = new Map<string, string>();
+    const getPublicFilePath = (fileName: string) => {
+      const filePath = joinPath(DIST_PUBLIC, fileName);
+      if (!filePath.startsWith(DIST_PUBLIC + '/')) {
+        throw new Error('fileName escapes the public directory: ' + fileName);
+      }
+      return filePath;
+    };
 
     await handleBuild({
       renderRsc: renderUtils.renderRsc,
@@ -124,25 +149,26 @@ const toProcessBuild =
       saveBuildMetadata: async (key, value) => {
         buildMetadata.set(key, value);
       },
-      withRequest: (req, fn) => INTERNAL_runWithContext(req, fn),
       generateFile: async (fileName, body) => {
         await emitFile(
-          joinPath(DIST_PUBLIC, fileName),
+          getPublicFilePath(fileName),
           typeof body === 'string' ? stringToStream(body) : body,
         );
       },
       generateDefaultHtml: async (fileName) => {
         await emitFile(
-          joinPath(DIST_PUBLIC, fileName),
+          getPublicFilePath(fileName),
           stringToStream(await getFallbackHtml()),
         );
       },
+      unstable_registerPrunableFile,
     });
-
     await emitFile(
       joinPath(DIST_SERVER, BUILD_METADATA_FILE),
       stringToStream(
-        `export const buildMetadata = new Map(${JSON.stringify(Array.from(buildMetadata))});`,
+        `export const buildMetadata = new Map(${JSON.stringify(
+          Array.from(buildMetadata),
+        )});`,
       ),
     );
   };
@@ -156,7 +182,7 @@ export const createServerEntryAdapter: CreateServerEntryAdapter =
         handlers,
         processRequest,
         processBuild,
-        setAllEnv: INTERNAL_setAllEnv,
+        setAllEnv,
         config,
         isBuild,
         notFoundHtml,

@@ -1,5 +1,6 @@
 import { getRequestListener } from '@hono/node-server';
 import type { MiddlewareHandler } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { Hono } from 'hono/tiny';
 import { unstable_createServerEntryAdapter as createServerEntryAdapter } from 'waku/adapter-builders';
 import {
@@ -9,9 +10,10 @@ import {
 import type { BuildOptions } from './vercel-build-enhancer.js';
 
 const { DIST_PUBLIC } = constants;
-const { contextMiddleware, rscMiddleware, middlewareRunner } = honoMiddleware;
-(global as any).__WAKU_HONO_NODE_SERVER_GET_REQUEST_LISTENER__ =
-  getRequestListener;
+const { rscMiddleware, middlewareRunner } = honoMiddleware;
+
+const DEFAULT_BODY_LIMIT_MAX_SIZE = 100 * 1024 * 1024;
+globalThis.__WAKU_HONO_NODE_SERVER_GET_REQUEST_LISTENER__ = getRequestListener;
 
 export default createServerEntryAdapter(
   (
@@ -19,11 +21,16 @@ export default createServerEntryAdapter(
     options?: {
       static?: boolean;
       assetsDir?: string;
-      middlewareFns?: (() => MiddlewareHandler)[];
+      bodyLimit?: Parameters<typeof bodyLimit>[0] | false;
+      middlewareFns?: ((opts: { app: Hono }) => MiddlewareHandler)[];
       middlewareModules?: Record<string, () => Promise<unknown>>;
     },
   ) => {
-    const { middlewareFns = [], middlewareModules = {} } = options || {};
+    const {
+      bodyLimit: bodyLimitOptions,
+      middlewareFns = [],
+      middlewareModules = {},
+    } = options || {};
     const app = new Hono();
     app.notFound((c) => {
       if (notFoundHtml) {
@@ -31,11 +38,15 @@ export default createServerEntryAdapter(
       }
       return c.text('404 Not Found', 404);
     });
-    app.use(contextMiddleware());
-    for (const middlewareFn of middlewareFns) {
-      app.use(middlewareFn());
+    if (bodyLimitOptions !== false) {
+      app.use(
+        bodyLimit(bodyLimitOptions ?? { maxSize: DEFAULT_BODY_LIMIT_MAX_SIZE }),
+      );
     }
-    app.use(middlewareRunner(middlewareModules as never));
+    for (const middlewareFn of middlewareFns) {
+      app.use(middlewareFn({ app }));
+    }
+    app.use(middlewareRunner(middlewareModules as never, { app }));
     app.use(rscMiddleware({ processRequest }));
     const buildOptions: BuildOptions = {
       assetsDir: options?.assetsDir || 'assets',

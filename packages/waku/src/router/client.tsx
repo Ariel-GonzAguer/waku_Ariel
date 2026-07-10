@@ -7,6 +7,8 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useTransition,
@@ -21,58 +23,93 @@ import type {
   TransitionFunction,
 } from 'react';
 import { preloadModule } from 'react-dom';
-import { getErrorInfo } from '../lib/utils/custom-errors.js';
-import { addBase, removeBase } from '../lib/utils/path.js';
 import {
   Root,
   Slot,
+  unstable_addBase as addBase,
+  unstable_getErrorInfo as getErrorInfo,
+  unstable_isImmutableElement as isImmutableElement,
   unstable_prefetchRsc as prefetchRsc,
   unstable_registerCallServerElementsListener as registerCallServerElementsListener,
+  unstable_removeBase as removeBase,
+  unstable_upsertRscReloadListener as upsertRscReloadListener,
   useElementsPromise_UNSTABLE as useElementsPromise,
-  useFetchRscStore_UNSTABLE as useFetchRscStore,
   useRefetch,
-  unstable_withEnhanceFetchFn as withEnhanceFetchFn,
 } from '../minimal/client.js';
-import type { RouteConfig } from './base-types.js';
+import type {
+  RouteParams,
+  RouteSearch,
+} from './create-pages-utils/inferred-path-types.js';
+import { buildRouteHref } from './isomorphic-utils/build-route-href.js';
+import type {
+  BuildRouteHrefTarget,
+  RouteHref,
+  RoutePath,
+} from './isomorphic-utils/build-route-href.js';
+import { matchRouteParams } from './isomorphic-utils/match-route-params.js';
 import {
   HAS404_ID,
   IS_STATIC_ID,
   ROUTE_ID,
-  SKIP_HEADER,
   encodeRoutePath,
   encodeSliceId,
-} from './common.js';
-import type { RouteProps } from './common.js';
+  pathnameToRoutePath,
+} from './isomorphic-utils/route-path.js';
+import type { RouteProps } from './isomorphic-utils/route-path.js';
+import {
+  type AnyCodec,
+  getRouteSearchCodecId,
+  isCodec,
+} from './isomorphic-utils/search-codec-registry.js';
+import {
+  type PrefetchCache,
+  type PrefetchOptions,
+  type PrefetchedElementsStore,
+  getPrefetch,
+  prefetchCacheKey,
+  startPrefetch,
+} from './prefetch-cache.js';
 
-type AllowPathDecorators<Path extends string> = Path extends unknown
-  ?
-      | Path
-      | `${Path}?${string}`
-      | `${Path}#${string}`
-      | `?${string}`
-      | `#${string}`
-  : never;
-
-type InferredPaths = RouteConfig extends {
-  paths: infer UserPaths extends string;
-}
-  ? AllowPathDecorators<UserPaths>
-  : string;
-
-const normalizeRoutePath = (path: string) => {
-  path = removeBase(path, import.meta.env.WAKU_CONFIG_BASE_PATH);
-  for (const suffix of ['/', '/index.html']) {
-    if (path.endsWith(suffix)) {
-      return path.slice(0, -suffix.length) || '/';
-    }
-  }
-  return path;
+type NavigateOptions = {
+  /**
+   * indicates if the link should scroll or not on navigation
+   * - `true`: always scroll
+   * - `false`: never scroll
+   * - `undefined`: scroll on path/hash change (not on query-only change)
+   */
+  scroll?: boolean;
+  /**
+   * Commit instantly: paint the cached shell + its <Suspense> fallbacks right
+   * away and stream the dynamic parts in, instead of waiting for the response.
+   */
+  unstable_instant?: boolean;
 };
+
+type Navigate = {
+  (to: RouteHref, options?: NavigateOptions): Promise<void>;
+  <Path extends RoutePath>(
+    target: BuildRouteHrefTarget<Path>,
+    options?: NavigateOptions,
+  ): Promise<void>;
+};
+
+type Prefetch = {
+  (to: RouteHref, options?: PrefetchOptions): void;
+  <Path extends RoutePath>(
+    target: BuildRouteHrefTarget<Path>,
+    options?: PrefetchOptions,
+  ): void;
+};
+
+const pathnameToCurrentRoutePath = (pathname: string) =>
+  pathnameToRoutePath(
+    removeBase(pathname, import.meta.env.WAKU_CONFIG_BASE_PATH),
+  );
 
 const parseRoute = (url: URL): RouteProps => {
   const { pathname, searchParams, hash } = url;
   return {
-    path: normalizeRoutePath(pathname),
+    path: pathnameToCurrentRoutePath(pathname),
     query: searchParams.toString(),
     hash,
   };
@@ -86,28 +123,27 @@ const getRouteUrl = (route: RouteProps): URL => {
   return nextUrl;
 };
 
-const getHttpStatusFromMeta = (): string | undefined => {
-  const httpStatusMeta = document.querySelector('meta[name="httpstatus"]');
-  if (
-    httpStatusMeta &&
-    'content' in httpStatusMeta &&
-    typeof httpStatusMeta.content === 'string'
-  ) {
-    return httpStatusMeta.content;
+const parseRouteFromLocation = (): RouteProps => {
+  return parseRoute(new URL(window.location.href));
+};
+
+const getRouteFromElements = (
+  elements: Record<string, unknown>,
+): RouteProps | undefined => {
+  const routeData = elements[ROUTE_ID];
+  if (routeData) {
+    const [path, query] = routeData as [string, string];
+    return { path, query, hash: '' };
   }
   return undefined;
 };
 
-const parseRouteFromLocation = (): RouteProps => {
-  const httpStatus = getHttpStatusFromMeta();
-  if (httpStatus === '404') {
-    return { path: '/404', query: '', hash: '' };
-  }
-  return parseRoute(new URL(window.location.href));
-};
+const isMetaKey = (key: string) =>
+  key === ROUTE_ID || key === HAS404_ID || key.startsWith(IS_STATIC_ID);
 
 const shouldScrollByDefault = (url: URL) =>
-  url.pathname !== window.location.pathname ||
+  pathnameToCurrentRoutePath(url.pathname) !==
+    pathnameToCurrentRoutePath(window.location.pathname) ||
   url.hash !== window.location.hash;
 
 const isPathChange = (next: RouteProps, prev: RouteProps) =>
@@ -141,10 +177,11 @@ const createRscParams = (query: string): URLSearchParams => {
 
 type ChangeRouteOptions = {
   shouldScroll: boolean;
-  skipRefetch?: boolean;
+  refetch?: boolean; // true: force refetch, false: don't refetch, undefined: auto-decide based on route change
   mode?: undefined | 'push' | 'replace';
   url?: URL | undefined;
-  unstable_startTransition?: ((fn: TransitionFunction) => void) | undefined;
+  startTransition?: ((fn: TransitionFunction) => void) | undefined;
+  instant?: boolean | undefined;
 };
 
 type ChangeRoute = (
@@ -156,7 +193,7 @@ type ChangeRouteEvent = 'start' | 'complete';
 
 type ChangeRouteCallback = (route: RouteProps) => void;
 
-type PrefetchRoute = (route: RouteProps) => void;
+type PrefetchRoute = (route: RouteProps, options?: PrefetchOptions) => void;
 
 type SliceId = string;
 
@@ -205,62 +242,80 @@ const RouterContext = createContext<{
   fetchingSlices: Set<SliceId>;
 } | null>(null);
 
-export function useRouter() {
+const SearchCodecsContext = createContext<ReadonlyMap<string, AnyCodec>>(
+  new Map(),
+);
+
+const useResolveSearchCodec = () => {
+  const codecs = useContext(SearchCodecsContext);
+  return useCallback(
+    (routePath: string): AnyCodec | undefined => {
+      const id = getRouteSearchCodecId(routePath);
+      return id !== undefined ? codecs.get(id) : undefined;
+    },
+    [codecs],
+  );
+};
+
+const useRouterOrThrow = () => {
   const router = useContext(RouterContext);
   if (!router) {
     throw new Error('Missing Router');
   }
+  return router;
+};
 
+const resolveRouteHref = <Path extends RoutePath>(
+  to: RouteHref | BuildRouteHrefTarget<Path>,
+  resolveCodec: ReturnType<typeof useResolveSearchCodec>,
+): string =>
+  addBase(
+    typeof to === 'string' ? to : buildRouteHref(to, resolveCodec),
+    import.meta.env.WAKU_CONFIG_BASE_PATH,
+  );
+
+const resolveRouteUrl = <Path extends RoutePath>(
+  to: RouteHref | BuildRouteHrefTarget<Path>,
+  resolveCodec: ReturnType<typeof useResolveSearchCodec>,
+): URL => new URL(resolveRouteHref(to, resolveCodec), window.location.href);
+
+export function useRouter() {
+  const router = useRouterOrThrow();
   const { route, changeRoute, prefetchRoute } = router;
+  const resolveCodec = useResolveSearchCodec();
   const push = useCallback(
     async (
-      to: InferredPaths,
-      options?: {
-        /**
-         * indicates if the link should scroll or not on navigation
-         * - `true`: always scroll
-         * - `false`: never scroll
-         * - `undefined`: scroll on path/hash change (not on query-only change)
-         */
-        scroll?: boolean;
-      },
+      to: RouteHref | BuildRouteHrefTarget<RoutePath>,
+      options?: NavigateOptions,
     ) => {
-      to = addBase(to, import.meta.env.WAKU_CONFIG_BASE_PATH);
-      const url = new URL(to, window.location.href);
+      const url = resolveRouteUrl(to, resolveCodec);
       await changeRoute(parseRoute(url), {
         shouldScroll: options?.scroll ?? shouldScrollByDefault(url),
         mode: 'push',
         url,
+        instant: options?.unstable_instant,
       });
     },
-    [changeRoute],
-  );
+    [changeRoute, resolveCodec],
+  ) as Navigate;
   const replace = useCallback(
     async (
-      to: InferredPaths,
-      options?: {
-        /**
-         * indicates if the link should scroll or not on navigation
-         * - `true`: always scroll
-         * - `false`: never scroll
-         * - `undefined`: scroll on path/hash change (not on query-only change)
-         */
-        scroll?: boolean;
-      },
+      to: RouteHref | BuildRouteHrefTarget<RoutePath>,
+      options?: NavigateOptions,
     ) => {
-      to = addBase(to, import.meta.env.WAKU_CONFIG_BASE_PATH);
-      const url = new URL(to, window.location.href);
+      const url = resolveRouteUrl(to, resolveCodec);
       await changeRoute(parseRoute(url), {
         shouldScroll: options?.scroll ?? shouldScrollByDefault(url),
         mode: 'replace',
         url,
+        instant: options?.unstable_instant,
       });
     },
-    [changeRoute],
-  );
+    [changeRoute, resolveCodec],
+  ) as Navigate;
   const reload = useCallback(async () => {
     const url = new URL(window.location.href);
-    await changeRoute(parseRoute(url), { shouldScroll: true });
+    await changeRoute(parseRoute(url), { shouldScroll: true, refetch: true });
   }, [changeRoute]);
   const back = useCallback(() => {
     // FIXME is this correct?
@@ -271,12 +326,15 @@ export function useRouter() {
     window.history.forward();
   }, []);
   const prefetch = useCallback(
-    (to: string) => {
-      const url = new URL(to, window.location.href);
-      prefetchRoute(parseRoute(url));
+    (
+      to: RouteHref | BuildRouteHrefTarget<RoutePath>,
+      options?: PrefetchOptions,
+    ) => {
+      const url = resolveRouteUrl(to, resolveCodec);
+      prefetchRoute(parseRoute(url), options);
     },
-    [prefetchRoute],
-  );
+    [prefetchRoute, resolveCodec],
+  ) as Prefetch;
   return {
     ...route,
     push,
@@ -289,12 +347,138 @@ export function useRouter() {
   };
 }
 
+/**
+ * Read the current route's params, typed from the `from` path, or null when
+ * the current path does not match it. Re-renders when the route path changes.
+ * The result is memoized by path, so its identity changes on navigation to a
+ * different path; read its fields rather than using the object itself as an
+ * effect dependency.
+ */
+export function useParams_UNSTABLE<Path extends RoutePath>({
+  from,
+}: {
+  from: Path;
+}): RouteParams<Path> | null {
+  const { path } = useRouter();
+  return useMemo(() => matchRouteParams(from, path), [from, path]);
+}
+
+/**
+ * Provide search codecs to `useSearch_UNSTABLE`, `useSetSearch_UNSTABLE`,
+ * `push`, and `Link`. Render it in your root layout so the codecs are present in
+ * both the SSR render and the browser. Pass only search codecs: a codec-only
+ * module (via `import * as`), a record, or an array. A value that is not a codec
+ * is ignored with a warning, so keep helpers and constants out of the module you
+ * pass (or list the codecs explicitly).
+ */
+export function Unstable_SearchCodecsProvider({
+  searchCodecs,
+  children,
+}: {
+  searchCodecs: Record<string, unknown> | readonly unknown[];
+  children: ReactNode;
+}): ReactElement {
+  const codecs = useMemo(() => {
+    const map = new Map<string, AnyCodec>();
+    const values = Array.isArray(searchCodecs)
+      ? searchCodecs
+      : Object.values(searchCodecs);
+    for (const value of values) {
+      if (!isCodec(value)) {
+        console.warn(
+          'Unstable_SearchCodecsProvider ignored a value that is not a search codec; pass only codecs (a codec-only module or an explicit array).',
+          value,
+        );
+        continue;
+      }
+      const existing = map.get(value.id);
+      if (existing && existing !== value) {
+        throw new Error(`Duplicate search codec id: "${value.id}"`);
+      }
+      map.set(value.id, value);
+    }
+    return map;
+  }, [searchCodecs]);
+  return <SearchCodecsContext value={codecs}>{children}</SearchCodecsContext>;
+}
+
+/**
+ * Read the current route's typed `search`, parsed client-side with the route's
+ * codec (provided via `Unstable_SearchCodecsProvider`), or null when the current
+ * path does not match `from` or the route has no codec. Re-renders when the
+ * query changes.
+ */
+export function useSearch_UNSTABLE<Path extends RoutePath>({
+  from,
+}: {
+  from: Path;
+}): RouteSearch<Path> | null {
+  const { path, query } = useRouter();
+  const codecs = useContext(SearchCodecsContext);
+  return useMemo(() => {
+    if (matchRouteParams(from, path) === null) {
+      return null;
+    }
+    const codecId = getRouteSearchCodecId(from);
+    const codec = codecId !== undefined ? codecs.get(codecId) : undefined;
+    return codec ? (codec.parse(query) as RouteSearch<Path>) : null;
+  }, [from, path, query, codecs]);
+}
+
+type SetSearch<Path extends RoutePath> = (
+  update:
+    | Partial<RouteSearch<Path>>
+    | ((prev: RouteSearch<Path>) => Partial<RouteSearch<Path>>),
+  options?: { history?: 'push' | 'replace'; scroll?: boolean },
+) => Promise<void>;
+
+/**
+ * Returns a setter for the current route's `search`, serialized client-side with
+ * the route's codec (provided via `Unstable_SearchCodecsProvider`). Accepts a
+ * partial or an updater of the current search and navigates (push by default, or
+ * replace) to the same path. A no-op when the current path does not match `from`
+ * or has no codec.
+ */
+export function useSetSearch_UNSTABLE<Path extends RoutePath>({
+  from,
+}: {
+  from: Path;
+}): SetSearch<Path> {
+  const router = useRouterOrThrow();
+  const { route, changeRoute } = router;
+  const codecs = useContext(SearchCodecsContext);
+  return useCallback<SetSearch<Path>>(
+    async (update, options) => {
+      if (matchRouteParams(from, route.path) === null) {
+        return;
+      }
+      const codecId = getRouteSearchCodecId(from);
+      const codec = codecId !== undefined ? codecs.get(codecId) : undefined;
+      if (!codec) {
+        return;
+      }
+      const prev = codec.parse(route.query) as RouteSearch<Path>;
+      const partial = typeof update === 'function' ? update(prev) : update;
+      const nextQuery = codec.serialize({ ...prev, ...partial });
+      const url = new URL(window.location.href);
+      url.search = nextQuery;
+      await changeRoute(parseRoute(url), {
+        shouldScroll: options?.scroll ?? false,
+        mode: options?.history ?? 'push',
+        url,
+      });
+    },
+    [from, route.path, route.query, codecs, changeRoute],
+  );
+}
+
 function useSharedRef<T>(
   ref: Ref<T | null> | undefined,
 ): [RefObject<T | null>, (node: T | null) => void | (() => void)] {
   const managedRef = useRef<T>(null);
 
   const handleRef = useCallback(
+    // eslint-disable-next-line react-hooks/immutability
     (node: T | null): void | (() => void) => {
       managedRef.current = node;
       const isRefCallback = typeof ref === 'function';
@@ -325,66 +509,88 @@ function useSharedRef<T>(
   return [managedRef, handleRef];
 }
 
-export type LinkProps = {
-  to: InferredPaths;
+type NavigationStatus = { pending?: boolean };
+
+const NavigationStatusContext = createContext<NavigationStatus>({});
+
+/**
+ * Returns the navigation status of the enclosing `Link`, like React's
+ * `useFormStatus`. `pending` is `true` while the navigation transition is in
+ * flight, until the destination route's async components resolve. Returns an
+ * empty object when called outside a `Link`.
+ */
+export const useNavigationStatus_UNSTABLE = (): NavigationStatus =>
+  useContext(NavigationStatusContext);
+
+export type LinkProps<Path extends RoutePath> = {
+  to: RouteHref | BuildRouteHrefTarget<Path>;
   children: ReactNode;
   /**
    * indicates if the link should scroll or not on navigation
    * - `true`: always scroll
    * - `false`: never scroll
-   * - `undefined`: scroll on path/hash change (not on query-only change)
+   * - `undefined`: scroll on path/hash change or repeated same-hash click (not query-only)
    */
   scroll?: boolean;
-  unstable_pending?: ReactNode;
-  unstable_notPending?: ReactNode;
-  unstable_prefetchOnEnter?: boolean;
-  unstable_prefetchOnView?: boolean;
+  /**
+   * Commit instantly: paint the cached shell + its <Suspense> fallbacks right
+   * away and stream the dynamic parts in.
+   */
+  unstable_instant?: boolean;
+  unstable_prefetchOnEnter?: PrefetchOptions;
+  unstable_prefetchOnView?: PrefetchOptions;
+  /**
+   * Overrides how the navigation transition is started, e.g. to integrate the
+   * browser View Transitions API. When provided, React's `useTransition` is
+   * bypassed, so `useNavigationStatus_UNSTABLE()` stays `{ pending: false }` for
+   * this link.
+   */
   unstable_startTransition?: ((fn: TransitionFunction) => void) | undefined;
   ref?: Ref<HTMLAnchorElement> | undefined;
 } & Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'href'>;
 
-export function Link({
+export function Link<Path extends RoutePath>({
   to,
   children,
   scroll,
-  unstable_pending,
-  unstable_notPending,
+  unstable_instant,
   unstable_prefetchOnEnter,
   unstable_prefetchOnView,
   unstable_startTransition,
   ref: refProp,
   ...props
-}: LinkProps): ReactElement {
-  to = addBase(to, import.meta.env.WAKU_CONFIG_BASE_PATH);
+}: LinkProps<Path>): ReactElement {
+  const resolveCodec = useResolveSearchCodec();
+  const resolvedTo = resolveRouteHref(to, resolveCodec);
   const router = useContext(RouterContext);
   const changeRoute = router
     ? router.changeRoute
     : () => {
         throw new Error('Missing Router');
       };
-  const prefetchRoute = router
-    ? router.prefetchRoute
-    : () => {
-        throw new Error('Missing Router');
-      };
   const [isPending, startTransition] = useTransition();
-  const startTransitionFn =
-    unstable_startTransition ||
-    ((unstable_pending || unstable_notPending) && startTransition) ||
-    ((fn: TransitionFunction) => fn());
+  const startTransitionFn = unstable_startTransition || startTransition;
   const [ref, setRef] = useSharedRef<HTMLAnchorElement>(refProp);
 
+  const prefetchOnView = !!unstable_prefetchOnView;
+  const prefetchOnViewMode = unstable_prefetchOnView?.mode;
+  const prefetchOnViewTtl = unstable_prefetchOnView?.ttl;
   useEffect(() => {
-    if (!unstable_prefetchOnView || !ref.current) {
+    if (!prefetchOnView || !ref.current) {
       return;
     }
     const observer = new IntersectionObserver(
       (entries) => {
         entries.forEach((entry) => {
           if (entry.isIntersecting) {
-            const url = new URL(to, window.location.href);
+            const url = new URL(resolvedTo, window.location.href);
             if (router && url.href !== window.location.href) {
-              router.prefetchRoute(parseRoute(url));
+              router.prefetchRoute(parseRoute(url), {
+                ...(prefetchOnViewMode ? { mode: prefetchOnViewMode } : {}),
+                ...(prefetchOnViewTtl !== undefined
+                  ? { ttl: prefetchOnViewTtl }
+                  : {}),
+              });
             }
           }
         });
@@ -397,20 +603,38 @@ export function Link({
     return () => {
       observer.disconnect();
     };
-  }, [unstable_prefetchOnView, router, to, ref]);
+  }, [
+    prefetchOnView,
+    prefetchOnViewMode,
+    prefetchOnViewTtl,
+    router,
+    resolvedTo,
+    ref,
+  ]);
   const internalOnClick = () => {
-    const url = new URL(to, window.location.href);
+    const url = new URL(resolvedTo, window.location.href);
     if (url.href !== window.location.href) {
       const route = parseRoute(url);
-      prefetchRoute(route);
-      startTransitionFn(async () => {
-        await changeRoute(route, {
+      preloadRouteModules(route.path);
+      if (unstable_instant) {
+        changeRoute(route, {
           shouldScroll: scroll ?? shouldScrollByDefault(url),
           mode: 'push',
           url,
-          unstable_startTransition: startTransitionFn,
+          instant: true,
+        }).catch(() => {});
+      } else {
+        startTransitionFn(async () => {
+          await changeRoute(route, {
+            shouldScroll: scroll ?? shouldScrollByDefault(url),
+            mode: 'push',
+            url,
+            startTransition: startTransitionFn,
+          });
         });
-      });
+      }
+    } else if (url.hash && scroll !== false) {
+      scrollToRoute(parseRoute(url), 'auto', false);
     }
   };
   const onClick = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -421,7 +645,11 @@ export function Link({
     if (props.target && props.target.toLowerCase() !== '_self') {
       console.warn('[Link] `target` is discouraged. Use `<a>` for this case.');
     }
-    if (props.download != null && props.download !== false) {
+    if (
+      props.download !== undefined &&
+      props.download !== null &&
+      props.download !== false
+    ) {
       console.warn(
         '[Link] `download` is discouraged. Use `<a>` for this case.',
       );
@@ -431,41 +659,27 @@ export function Link({
   };
   const onMouseEnter = unstable_prefetchOnEnter
     ? (event: MouseEvent<HTMLAnchorElement>) => {
-        const url = new URL(to, window.location.href);
+        const url = new URL(resolvedTo, window.location.href);
         if (url.href !== window.location.href) {
-          prefetchRoute(parseRoute(url));
+          router?.prefetchRoute(parseRoute(url), unstable_prefetchOnEnter);
         }
         props.onMouseEnter?.(event);
       }
     : props.onMouseEnter;
-  const ele = (
-    <a
-      {...props}
-      href={to}
-      onClick={onClick}
-      onMouseEnter={onMouseEnter}
-      ref={setRef}
-    >
-      {children}
-    </a>
+  const navigationStatus = useMemo(() => ({ pending: isPending }), [isPending]);
+  return (
+    <NavigationStatusContext value={navigationStatus}>
+      <a
+        {...props}
+        href={resolvedTo}
+        onClick={onClick}
+        onMouseEnter={onMouseEnter}
+        ref={setRef}
+      >
+        {children}
+      </a>
+    </NavigationStatusContext>
   );
-  if (isPending && unstable_pending !== undefined) {
-    return (
-      <>
-        {ele}
-        {unstable_pending}
-      </>
-    );
-  }
-  if (!isPending && unstable_notPending !== undefined) {
-    return (
-      <>
-        {ele}
-        {unstable_notPending}
-      </>
-    );
-  }
-  return ele;
 }
 
 const notAvailableInServer = (name: string) => () => {
@@ -529,10 +743,7 @@ const NotFound = ({
   reset: () => void;
   handledErrorSet: WeakSet<object>;
 }) => {
-  const router = useContext(RouterContext);
-  if (!router) {
-    throw new Error('Missing Router');
-  }
+  const router = useRouterOrThrow();
   const { changeRoute } = router;
   useEffect(() => {
     if (has404) {
@@ -564,10 +775,7 @@ const Redirect = ({
   reset: () => void;
   handledErrorSet: WeakSet<object>;
 }) => {
-  const router = useContext(RouterContext);
-  if (!router) {
-    throw new Error('Missing Router');
-  }
+  const router = useRouterOrThrow();
   const { changeRoute } = router;
   useEffect(() => {
     // ensure single re-fetch per server redirection error on StrictMode
@@ -578,9 +786,11 @@ const Redirect = ({
     handledErrorSet.add(error as object);
 
     const url = new URL(to, window.location.href);
-    // FIXME this condition seems too naive
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return;
+    }
     if (url.hostname !== window.location.hostname) {
-      window.location.replace(to);
+      window.location.replace(url.href);
       return;
     }
     const currentPath = window.location.pathname;
@@ -659,6 +869,12 @@ const ThrowError = ({ error }: { error: unknown }) => {
 const getRouteSlotId = (path: string) => 'route:' + path;
 const getSliceSlotId = (id: SliceId) => 'slice:' + id;
 
+const preloadRouteModules = (path: string) => {
+  globalThis.__WAKU_ROUTER_PREFETCH__?.(path, (id) => {
+    preloadModule(id, { as: 'script' });
+  });
+};
+
 export function Slice({
   id,
   children,
@@ -675,10 +891,7 @@ export function Slice({
       fallback: ReactNode;
     }
 )) {
-  const router = useContext(RouterContext);
-  if (!router) {
-    throw new Error('Missing Router');
-  }
+  const router = useRouterOrThrow();
   const { fetchingSlices } = router;
   const refetch = useRefetch();
   const slotId = getSliceSlotId(id);
@@ -686,9 +899,7 @@ export function Slice({
   const elements = use(elementsPromise);
   const needsToFetchSlice =
     props.lazy &&
-    (!(slotId in elements) ||
-      // FIXME: hard-coded for now
-      elements[IS_STATIC_ID + ':' + slotId] !== true);
+    (!(slotId in elements) || !isImmutableElement(elements, slotId));
   useEffect(() => {
     // FIXME this works because of subtle timing behavior.
     if (needsToFetchSlice && !fetchingSlices.has(id)) {
@@ -710,19 +921,43 @@ export function Slice({
   return <Slot id={slotId}>{children}</Slot>;
 }
 
+const getHashElement = (hash: string): HTMLElement | null => {
+  const raw = hash.slice(1);
+  const rawElement = document.getElementById(raw);
+  if (rawElement) {
+    return rawElement;
+  }
+  try {
+    return document.getElementById(decodeURIComponent(raw));
+  } catch {
+    return null;
+  }
+};
+
 const scrollToRoute = (
   route: RouteProps,
   behavior: ScrollBehavior,
   scrollTopForMissingHash: boolean,
 ) => {
   if (route.hash) {
-    const element = document.getElementById(route.hash.slice(1));
-    if (!element && !scrollTopForMissingHash) {
+    const element = getHashElement(route.hash);
+    if (!element) {
+      if (!scrollTopForMissingHash) {
+        return;
+      }
+      window.scrollTo({
+        left: 0,
+        top: 0,
+        behavior,
+      });
       return;
     }
+    const scrollMarginTop =
+      Number.parseFloat(window.getComputedStyle(element).scrollMarginTop) || 0;
     window.scrollTo({
       left: 0,
-      top: element ? element.getBoundingClientRect().top + window.scrollY : 0,
+      top:
+        element.getBoundingClientRect().top + window.scrollY - scrollMarginTop,
       behavior,
     });
     return;
@@ -734,52 +969,28 @@ const scrollToRoute = (
   });
 };
 
-const defaultRouteInterceptor = (route: RouteProps) => route;
-
-const InnerRouter = ({
-  initialRoute,
-  httpStatus,
-  routeInterceptor = defaultRouteInterceptor,
-}: {
-  initialRoute: RouteProps;
-  httpStatus: string | undefined;
-  routeInterceptor: ((route: RouteProps) => RouteProps | false) | undefined;
-}) => {
-  if (import.meta.hot) {
-    const refetchRoute = () => {
-      staticPathSetRef.current.clear();
-      cachedIdSetRef.current.clear();
-      const rscPath = encodeRoutePath(route.path);
-      const rscParams = createRscParams(route.query);
-      // eslint-disable-next-line @typescript-eslint/no-floating-promises
-      refetch(rscPath, rscParams);
-    };
-    globalThis.__WAKU_RSC_RELOAD_LISTENERS__ ||= [];
-    const index = globalThis.__WAKU_RSC_RELOAD_LISTENERS__.indexOf(
-      globalThis.__WAKU_REFETCH_ROUTE__!,
-    );
-    if (index !== -1) {
-      globalThis.__WAKU_RSC_RELOAD_LISTENERS__.splice(index, 1, refetchRoute);
-    } else {
-      globalThis.__WAKU_RSC_RELOAD_LISTENERS__.unshift(refetchRoute);
-    }
-    globalThis.__WAKU_REFETCH_ROUTE__ = refetchRoute;
+const writeUrlToHistory = (mode: 'push' | 'replace', url: URL) => {
+  if (mode === 'push') {
+    window.history.pushState(window.history.state, '', url);
+  } else {
+    window.history.replaceState(window.history.state, '', url);
   }
+};
 
-  const elementsPromise = useElementsPromise();
+const useElementsMetadata = (
+  elementsPromise: ReturnType<typeof useElementsPromise>,
+) => {
   const [has404, setHas404] = useState(false);
   const staticPathSetRef = useRef(new Set<string>());
-  const cachedIdSetRef = useRef(new Set<string>());
-  // FIXME this "fetchingSlices" hack feels suboptimal.
-  const fetchingSlicesRef = useRef(new Set<SliceId>());
+  const resolvedElementsRef = useRef<Record<string, unknown>>({});
   useEffect(() => {
     elementsPromise.then(
       (elements) => {
+        resolvedElementsRef.current = elements;
         const {
           [ROUTE_ID]: routeData,
           [IS_STATIC_ID]: isStatic,
           [HAS404_ID]: has404FromElements,
-          ...rest
         } = elements;
         if (has404FromElements) {
           setHas404(true);
@@ -790,11 +1001,53 @@ const InnerRouter = ({
             staticPathSetRef.current.add(path);
           }
         }
-        cachedIdSetRef.current = new Set(Object.keys(rest));
       },
       () => {},
     );
   }, [elementsPromise]);
+  return { has404, staticPathSetRef, resolvedElementsRef };
+};
+
+const defaultRouteInterceptor = (route: RouteProps) => route;
+
+const InnerRouter = ({
+  fallbackRoute,
+  routeInterceptor = defaultRouteInterceptor,
+}: {
+  fallbackRoute: RouteProps;
+  routeInterceptor: ((route: RouteProps) => RouteProps | false) | undefined;
+}) => {
+  const elementsPromise = useElementsPromise();
+  const elements = use(elementsPromise);
+  const routeFromElements = getRouteFromElements(elements);
+  const resolvedRoute =
+    routeFromElements && routeFromElements.path !== fallbackRoute.path
+      ? { ...routeFromElements, hash: fallbackRoute.hash }
+      : fallbackRoute;
+  const initialRouteRef = useRef(resolvedRoute);
+
+  if (import.meta.hot) {
+    // The etag cache is cleared by minimal's own reload listener, which Root
+    // registers (via unstable_fetchRsc) ahead of this one, so it runs first.
+    const refetchRoute = () => {
+      staticPathSetRef.current.clear();
+      const rscPath = encodeRoutePath(route.path);
+      const rscParams = createRscParams(route.query);
+      // eslint-disable-next-line @typescript-eslint/no-floating-promises
+      refetch(rscPath, rscParams);
+    };
+    upsertRscReloadListener(globalThis.__WAKU_REFETCH_ROUTE__, refetchRoute);
+    globalThis.__WAKU_REFETCH_ROUTE__ = refetchRoute;
+  }
+
+  const { has404, staticPathSetRef, resolvedElementsRef } =
+    useElementsMetadata(elementsPromise);
+  // FIXME this "fetchingSlices" hack feels suboptimal.
+  const fetchingSlicesRef = useRef(new Set<SliceId>());
+  const prefetchedElementsStoreRef = useRef<PrefetchedElementsStore>(new Map());
+  // A ref (not a module-level map) so it is scoped to the router instance and
+  // reset on remount.
+  const prefetchCacheRef = useRef<PrefetchCache>(new Map());
 
   const refetch = useRefetch();
   const [route, setRoute] = useState(() => ({
@@ -802,7 +1055,7 @@ const InnerRouter = ({
     // to ignore the hash, because on server side there is none.
     // Otherwise there will be a hydration error.
     // The client side route, including the hash, will be updated in the effect below.
-    ...initialRoute,
+    ...initialRouteRef.current,
     hash: '',
   }));
   const routeChangeListenersRef = useRef<ReturnType<
@@ -812,14 +1065,41 @@ const InnerRouter = ({
     routeChangeListenersRef.current = createRouteChangeListeners();
   }
   // Update the route post-load to include the current hash.
-  useEffect(() => {
-    setRoute((prev) => (isSameRoute(prev, initialRoute) ? prev : initialRoute));
-  }, [initialRoute]);
-  const [err, setErr] = useState<unknown>(null);
   const routeRef = useRef(route);
   useEffect(() => {
+    const route = {
+      ...initialRouteRef.current,
+      hash: window.location.hash || initialRouteRef.current.hash,
+    };
     routeRef.current = route;
-  }, [route]);
+    setRoute((prev) => (isSameRoute(prev, route) ? prev : route));
+    setErr(null);
+    setPendingScroll(null);
+    setPendingHistory(null);
+  }, []);
+  const [err, setErr] = useState<unknown>(null);
+  const [pendingHistory, setPendingHistory] = useState<{
+    mode: 'push' | 'replace';
+    url: URL | undefined;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (pendingHistory) {
+      const { mode, url } = pendingHistory;
+      const urlToWrite = url || getRouteUrl(route);
+      writeUrlToHistory(mode, urlToWrite);
+    }
+  }, [route, pendingHistory]);
+  const [pendingScroll, setPendingScroll] = useState<{
+    pathChanged: boolean;
+  } | null>(null);
+  useLayoutEffect(() => {
+    if (pendingScroll) {
+      const { pathChanged } = pendingScroll;
+      const scrollBehavior: ScrollBehavior = pathChanged ? 'instant' : 'auto';
+      scrollToRoute(route, scrollBehavior, pathChanged);
+    }
+  }, [route, pendingScroll]);
+  // TODO(daishi): consider combining three or four useState hooks above.
 
   const [routeChangeEvents, emitRouteChangeEvent] =
     routeChangeListenersRef.current;
@@ -832,103 +1112,152 @@ const InnerRouter = ({
       const isAborted = () => abortController.signal.aborted;
       emitRouteChangeEvent('start', nextRoute);
       const startTransitionFn =
-        options.unstable_startTransition || ((fn: TransitionFunction) => fn());
-      const { skipRefetch } = options;
-      const historyPathnameBeforeChange = window.location.pathname;
-      const writeHistoryIfNeeded = (
-        mode: undefined | 'push' | 'replace',
-        url: false | URL | undefined,
-      ) => {
-        if (
-          mode &&
-          url &&
-          window.location.pathname === historyPathnameBeforeChange
-        ) {
-          if (mode === 'push') {
-            window.history.pushState(window.history.state, '', url);
-          } else {
-            window.history.replaceState(window.history.state, '', url);
-          }
-        }
-      };
+        options.startTransition || ((fn: TransitionFunction) => fn());
+      const prevPathname = window.location.pathname;
       let { mode, url } = options;
-      const requestedUrlToWrite = mode && (url || getRouteUrl(nextRoute));
       const routeBeforeChange = routeRef.current;
+      const shouldRefetch =
+        options.refetch ?? !isSameRoute(nextRoute, routeBeforeChange);
       const pathChanged = isPathChange(nextRoute, routeBeforeChange);
-      setErr(null);
-      if (!staticPathSetRef.current.has(nextRoute.path) && !skipRefetch) {
-        const rscPath = encodeRoutePath(nextRoute.path);
-        const rscParams = createRscParams(nextRoute.query);
-        const skipHeaderEnhancer =
-          (fetchFn: typeof fetch) =>
-          (input: RequestInfo | URL, init: RequestInit = {}) => {
-            if (init.signal === undefined) {
-              init.signal = abortController.signal;
-            }
-            const skipStr = JSON.stringify(Array.from(cachedIdSetRef.current));
-            const headers = (init.headers ||= {});
-            if (Array.isArray(headers)) {
-              headers.push([SKIP_HEADER, skipStr]);
-            } else if (headers instanceof Headers) {
-              headers.set(SKIP_HEADER, skipStr);
-            } else {
-              (headers as Record<string, string>)[SKIP_HEADER] = skipStr;
-            }
-            return fetchFn(input, init);
-          };
-        try {
-          const elements = await refetch(
-            rscPath,
-            rscParams,
-            withEnhanceFetchFn(skipHeaderEnhancer),
-          );
-          const { [ROUTE_ID]: routeData, [IS_STATIC_ID]: isStatic } = elements;
-          if (routeData) {
-            const [path, query] = routeData as [string, string];
-            if (
-              nextRoute.path !== path ||
-              (!isStatic && nextRoute.query !== query)
-            ) {
-              nextRoute = {
-                path,
-                query,
-                hash: '',
-              };
-              if (mode) {
-                mode = path === '/404' ? undefined : 'push';
-                url = undefined;
-              }
-            }
-          }
-        } catch (e) {
-          if (isAborted()) {
-            return;
-          }
-          writeHistoryIfNeeded(mode, requestedUrlToWrite);
-          routeChangeAbortRef.current = null;
-          setErr(e);
-          throw e;
+      const isStaticSlot = (key: string) =>
+        isImmutableElement(resolvedElementsRef.current, key);
+      const commitRoute = (route: RouteProps) => {
+        routeRef.current = route;
+        setRoute(route);
+        setErr(null);
+        setPendingScroll(options.shouldScroll ? { pathChanged } : null);
+        setPendingHistory(mode ? { mode, url } : null);
+      };
+      const getRedirect = (
+        elements: Record<string, unknown>,
+      ): RouteProps | undefined => {
+        const serverRoute = getRouteFromElements(elements);
+        const isStatic = elements[IS_STATIC_ID];
+        if (
+          serverRoute &&
+          (serverRoute.path !== nextRoute.path ||
+            (!isStatic && serverRoute.query !== nextRoute.query))
+        ) {
+          return serverRoute;
         }
-      }
-      if (isAborted()) {
-        return;
-      }
-      const urlToWrite = mode && (url || getRouteUrl(nextRoute));
-      const scrollBehavior: ScrollBehavior = pathChanged ? 'instant' : 'auto';
-      startTransitionFn(() => {
+        return undefined;
+      };
+      const commitInTransition = () => {
         if (isAborted()) {
           return;
         }
-        writeHistoryIfNeeded(mode, urlToWrite);
-        setRoute(nextRoute);
-        routeChangeAbortRef.current = null;
-        if (options.shouldScroll) {
-          scrollToRoute(nextRoute, scrollBehavior, pathChanged);
+        startTransitionFn(() => {
+          commitRoute(nextRoute);
+          routeChangeAbortRef.current = null;
+          emitRouteChangeEvent('complete', nextRoute);
+        });
+      };
+      if (staticPathSetRef.current.has(nextRoute.path) || !shouldRefetch) {
+        commitInTransition();
+        return;
+      }
+      const rscPath = encodeRoutePath(nextRoute.path);
+      const rscParams = createRscParams(nextRoute.query);
+      const targetUrl = url || getRouteUrl(nextRoute);
+      const onBuildIdMismatch = () => {
+        window.history.pushState(window.history.state, '', targetUrl);
+        window.location.reload();
+      };
+      // Reuse a prefetch (matched by path and query) within its ttl; an
+      // in-flight one is adopted as the data source (it resolves no later
+      // than a fresh request, and prefetches are not abortable anyway).
+      const cached = getPrefetch(
+        prefetchCacheRef.current,
+        prefetchCacheKey(rscPath, nextRoute.query),
+        Date.now(),
+      );
+      if (options.instant) {
+        const prefetchedElements =
+          prefetchedElementsStoreRef.current.get(rscPath);
+        const routeSlotId = getRouteSlotId(nextRoute.path);
+        if (
+          isStaticSlot(routeSlotId) ||
+          (prefetchedElements &&
+            isImmutableElement(prefetchedElements, routeSlotId))
+        ) {
+          const pin = (key: string) => isMetaKey(key) || isStaticSlot(key);
+          const dataPromise = refetch(rscPath, rscParams, {
+            signal: abortController.signal,
+            unstable_swr: {
+              pin,
+              ...(prefetchedElements ? { base: prefetchedElements } : {}),
+            },
+            onBuildIdMismatch,
+            ...(cached ? { unstable_prefetched: cached.promise } : {}),
+          });
+          commitRoute(nextRoute);
+          return dataPromise.then(
+            (elements) => {
+              if (isAborted()) {
+                return;
+              }
+              routeChangeAbortRef.current = null;
+              const redirect = getRedirect(elements);
+              if (redirect) {
+                routeRef.current = redirect;
+                setRoute(redirect);
+                if (redirect.path !== '/404') {
+                  setPendingHistory({
+                    mode: 'replace',
+                    url: getRouteUrl(redirect),
+                  });
+                }
+              }
+              emitRouteChangeEvent('complete', redirect ?? nextRoute);
+            },
+            (e) => {
+              if (isAborted()) {
+                return;
+              }
+              routeChangeAbortRef.current = null;
+              setErr(e);
+              throw e;
+            },
+          );
         }
-        emitRouteChangeEvent('complete', nextRoute);
-      });
+      }
+      try {
+        const elements = await refetch(rscPath, rscParams, {
+          signal: abortController.signal,
+          onBuildIdMismatch,
+          ...(cached ? { unstable_prefetched: cached.promise } : {}),
+        });
+        const redirect = getRedirect(elements);
+        if (redirect) {
+          nextRoute = redirect;
+          if (mode) {
+            mode = redirect.path === '/404' ? undefined : 'push';
+            url = undefined;
+          }
+        }
+      } catch (e) {
+        if (isAborted()) {
+          return;
+        }
+        routeChangeAbortRef.current = null;
+        // Write URL synchronously
+        // React may rollback transition state updates when the render throws
+        if (mode && window.location.pathname === prevPathname) {
+          writeUrlToHistory(mode, targetUrl);
+        }
+        setErr(e);
+        throw e;
+      }
+      commitInTransition();
     },
-    [emitRouteChangeEvent, refetch],
+    [
+      emitRouteChangeEvent,
+      refetch,
+      staticPathSetRef,
+      resolvedElementsRef,
+      prefetchCacheRef,
+      prefetchedElementsStoreRef,
+    ],
   );
   const applyChangeRouteData = useCallback(
     async (routeData: unknown, isStatic: unknown) => {
@@ -948,7 +1277,7 @@ const InnerRouter = ({
       url.search = query;
       url.hash = '';
       await changeRoute(parseRoute(url), {
-        skipRefetch: true,
+        refetch: false,
         shouldScroll: false,
         mode: path === '/404' ? undefined : 'push',
         url,
@@ -956,7 +1285,6 @@ const InnerRouter = ({
     },
     [changeRoute],
   );
-  const fetchRscStore = useFetchRscStore();
   useEffect(() => {
     const listener = (elements: Record<string, unknown>) => {
       const { [ROUTE_ID]: routeData, [IS_STATIC_ID]: isStatic } = elements;
@@ -964,34 +1292,28 @@ const InnerRouter = ({
         console.log('Error while handling route updates:', err);
       });
     };
-    return registerCallServerElementsListener(fetchRscStore, listener);
-  }, [applyChangeRouteData, fetchRscStore]);
+    return registerCallServerElementsListener(listener);
+  }, [applyChangeRouteData]);
 
-  const prefetchRoute: PrefetchRoute = useCallback((route) => {
-    if (staticPathSetRef.current.has(route.path)) {
-      return;
-    }
-    const rscPath = encodeRoutePath(route.path);
-    const rscParams = createRscParams(route.query);
-    const skipHeaderEnhancer =
-      (fetchFn: typeof fetch) =>
-      (input: RequestInfo | URL, init: RequestInit = {}) => {
-        const skipStr = JSON.stringify(Array.from(cachedIdSetRef.current));
-        const headers = (init.headers ||= {});
-        if (Array.isArray(headers)) {
-          headers.push([SKIP_HEADER, skipStr]);
-        } else if (headers instanceof Headers) {
-          headers.set(SKIP_HEADER, skipStr);
-        } else {
-          (headers as Record<string, string>)[SKIP_HEADER] = skipStr;
-        }
-        return fetchFn(input, init);
-      };
-    prefetchRsc(rscPath, rscParams, withEnhanceFetchFn(skipHeaderEnhancer));
-    (globalThis as any).__WAKU_ROUTER_PREFETCH__?.(route.path, (id: string) => {
-      preloadModule(id, { as: 'script' });
-    });
-  }, []);
+  const prefetchRoute: PrefetchRoute = useCallback(
+    (route, options) => {
+      preloadRouteModules(route.path);
+      if (staticPathSetRef.current.has(route.path)) {
+        return;
+      }
+      const rscPath = encodeRoutePath(route.path);
+      const rscParams = createRscParams(route.query);
+      startPrefetch(
+        prefetchCacheRef.current,
+        prefetchedElementsStoreRef.current,
+        rscPath,
+        route.query,
+        () => prefetchRsc(rscPath, rscParams),
+        options,
+      );
+    },
+    [staticPathSetRef, prefetchCacheRef, prefetchedElementsStoreRef],
+  );
 
   useEffect(() => {
     const callback = () => {
@@ -1003,7 +1325,6 @@ const InnerRouter = ({
       }
       changeRoute(nextRoute, {
         shouldScroll: shouldScrollForRouteChange(nextRoute, routeRef.current),
-        skipRefetch: isSameRoute(nextRoute, routeRef.current),
       }).catch((err) => {
         console.log('Error while navigating back:', err);
       });
@@ -1022,7 +1343,6 @@ const InnerRouter = ({
     );
   const rootElement = (
     <Slot id="root">
-      <meta name="httpstatus" content={httpStatus} />
       <CustomErrorHandler has404={has404}>{routeElement}</CustomErrorHandler>
     </Slot>
   );
@@ -1043,25 +1363,17 @@ const InnerRouter = ({
 
 export function Router({
   initialRoute = parseRouteFromLocation(),
-  unstable_fetchRscStore,
   unstable_routeInterceptor,
 }: {
   initialRoute?: RouteProps;
-  unstable_fetchRscStore?: Parameters<typeof Root>[0]['fetchRscStore'];
   unstable_routeInterceptor?: (route: RouteProps) => RouteProps | false;
 }) {
   const initialRscPath = encodeRoutePath(initialRoute.path);
   const initialRscParams = createRscParams(initialRoute.query);
-  const httpStatus = getHttpStatusFromMeta();
   return (
-    <Root
-      initialRscPath={initialRscPath}
-      initialRscParams={initialRscParams}
-      fetchRscStore={unstable_fetchRscStore}
-    >
+    <Root initialRscPath={initialRscPath} initialRscParams={initialRscParams}>
       <InnerRouter
-        initialRoute={initialRoute}
-        httpStatus={httpStatus}
+        fallbackRoute={initialRoute}
         routeInterceptor={unstable_routeInterceptor}
       />
     </Root>
@@ -1080,20 +1392,9 @@ const MOCK_ROUTE_CHANGE_LISTENER: Record<
  * ServerRouter for SSR
  * This is not a public API.
  */
-export function INTERNAL_ServerRouter({
-  route,
-  httpstatus,
-}: {
-  route: RouteProps;
-  httpstatus: number;
-}) {
+export function INTERNAL_ServerRouter({ route }: { route: RouteProps }) {
   const routeElement = <Slot id={getRouteSlotId(route.path)} />;
-  const rootElement = (
-    <Slot id="root">
-      <meta name="httpstatus" content={`${httpstatus}`} />
-      {routeElement}
-    </Slot>
-  );
+  const rootElement = <Slot id="root">{routeElement}</Slot>;
   return (
     <>
       <RouterContext
@@ -1111,13 +1412,12 @@ export function INTERNAL_ServerRouter({
   );
 }
 
-// Highly experimental to expose internal APIs
+// Expose internal APIs
 // Subject to change without notice
 export type Unstable_RouteProps = RouteProps;
 export const unstable_HAS404_ID = HAS404_ID;
 export const unstable_IS_STATIC_ID = IS_STATIC_ID;
 export const unstable_ROUTE_ID = ROUTE_ID;
-export const unstable_SKIP_HEADER = SKIP_HEADER;
 export const unstable_encodeRoutePath = encodeRoutePath;
 export const unstable_encodeSliceId = encodeSliceId;
 export const unstable_getRouteSlotId = getRouteSlotId;
@@ -1130,7 +1430,15 @@ export type Unstable_ChangeRoute = ChangeRoute;
 export type Unstable_ChangeRouteEvent = ChangeRouteEvent;
 export type Unstable_ChangeRouteCallback = ChangeRouteCallback;
 export type Unstable_PrefetchRoute = PrefetchRoute;
+export type Unstable_PrefetchOptions = PrefetchOptions;
 export type Unstable_SliceId = SliceId;
-export type Unstable_InferredPaths = InferredPaths;
+export type Unstable_RouteHref = RouteHref;
+export type Unstable_RoutePath = RoutePath;
+export type Unstable_BuildRouteHrefTarget<Path extends RoutePath> =
+  BuildRouteHrefTarget<Path>;
+export type Unstable_RouteParams<Path extends RoutePath> = RouteParams<Path>;
+export type Unstable_RouteSearch<Path extends RoutePath> = RouteSearch<Path>;
+export const unstable_buildRouteHref = buildRouteHref;
+export const unstable_matchRouteParams = matchRouteParams;
+export const unstable_useResolveSearchCodec = useResolveSearchCodec;
 export const unstable_parseRoute = parseRoute;
-export const unstable_getHttpStatusFromMeta = getHttpStatusFromMeta;

@@ -1,6 +1,6 @@
 {
   "name": "create-waku",
-  "version": "0.12.5-1.0.0-alpha.4-0",
+  "version": "0.13.0-1.0.0-beta.6-0",
   "author": "Daishi Kato",
   "type": "module",
   "contributors": [
@@ -16,26 +16,25 @@
   },
   "files": [
     "dist",
-    "template"
+    "templates"
   ],
   "scripts": {
     "start": "node ./dist/index.js",
     "dev": "pnpm build --watch",
-    "compile": "rm -rf template dist *.tsbuildinfo && pnpm run template && pnpm run build",
-    "template": "cp -r ../../examples template && rm -rf template/*/dist && rm -rf template/*/node_modules && rm -rf template/*.tsbuildinfo && (for d in template/*; do mv $d/.gitignore $d/gitignore || true; done)",
+    "compile": "rm -rf dist *.tsbuildinfo templates && cp -r ../../templates templates && rm -rf templates/*/node_modules templates/*/dist templates/*/.cache templates/*/*.tsbuildinfo templates/*/src/pages.gen.ts && (for d in templates/*; do mv $d/.gitignore $d/gitignore || true; done) && pnpm run build",
     "build": "tsup",
     "test": "npm_config_user_agent=pnpm vitest run"
   },
   "devDependencies": {
-    "@clack/prompts": "^1.0.1",
+    "@clack/prompts": "^1.6.0",
     "@types/fs-extra": "^11.0.4",
-    "@types/tar": "^6.1.13",
+    "@types/tar": "^7.0.87",
     "execa": "^9.6.1",
-    "fs-extra": "^11.3.3",
+    "fs-extra": "^11.3.5",
     "picocolors": "^1.1.1",
-    "tar": "^7.5.7",
+    "tar": "^7.5.17",
     "tsup": "^8.5.1",
     "update-check": "^1.5.4",
-    "vitest": "^4.0.18"
+    "vitest": "^4.1.9"
   }
 }

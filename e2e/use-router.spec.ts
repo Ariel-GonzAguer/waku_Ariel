@@ -29,13 +29,27 @@ test.describe('useRouter', () => {
       await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
       await expect(page.getByTestId('path')).toHaveText('Path: /static');
     });
+
+    test(`on dynamic pages with trailing slash`, async ({ page }) => {
+      await page.goto(`http://localhost:${port}/dynamic/`);
+      await expect(
+        page.getByRole('heading', { name: 'Dynamic' }),
+      ).toBeVisible();
+      await expect(page.getByTestId('path')).toHaveText('Path: /dynamic');
+    });
+
+    test(`on static pages with trailing slash`, async ({ page }) => {
+      await page.goto(`http://localhost:${port}/static/`);
+      await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
+      await expect(page.getByTestId('path')).toHaveText('Path: /static');
+    });
   });
 
   test.describe('updates path on link navigation', () => {
     test(`on dynamic pages`, async ({ page }) => {
       await page.goto(`http://localhost:${port}/dynamic`);
       await waitForHydration(page);
-      await page.click('text=Go to static');
+      await page.getByText('Go to static', { exact: true }).click();
       await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
       await expect(page.getByTestId('path')).toHaveText('Path: /static');
     });
@@ -43,7 +57,7 @@ test.describe('useRouter', () => {
     test(`on static pages`, async ({ page }) => {
       await page.goto(`http://localhost:${port}/static`);
       await waitForHydration(page);
-      await page.click('text=Go to dynamic');
+      await page.locator('text=Go to dynamic').click();
       await expect(
         page.getByRole('heading', { name: 'Dynamic' }),
       ).toBeVisible();
@@ -53,7 +67,7 @@ test.describe('useRouter', () => {
     test('router.push changes the page', async ({ page }) => {
       await page.goto(`http://localhost:${port}/dynamic`);
       await waitForHydration(page);
-      await page.click('text=Static router.push button');
+      await page.locator('text=Static router.push button').click();
       await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
       await expect(page.getByTestId('path')).toHaveText('Path: /static');
     });
@@ -63,7 +77,9 @@ test.describe('useRouter', () => {
     }) => {
       await page.goto(`http://localhost:${port}/dynamic`);
       await waitForHydration(page);
-      await page.getByRole('link', { name: 'Go to static' }).click();
+      await page
+        .getByRole('link', { name: 'Go to static', exact: true })
+        .click();
       await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
       const beforeReplaceHistoryLength = await page.evaluate(
         () => window.history.length,
@@ -94,10 +110,12 @@ test.describe('useRouter', () => {
     }) => {
       await page.goto(`http://localhost:${port}/dynamic`);
       await waitForHydration(page);
-      await page.click('text=Increment query');
+      await page.getByText('Increment query', { exact: true }).click();
       await expect(page.getByTestId('query')).toHaveText('Query: 1');
 
-      await page.getByRole('link', { name: 'Go to static' }).click();
+      await page
+        .getByRole('link', { name: 'Go to static', exact: true })
+        .click();
       await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
       await expect(page.getByTestId('query')).toHaveText('Query: 0');
 
@@ -155,7 +173,32 @@ test.describe('useRouter', () => {
       await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
       await expect(page.getByTestId('query')).toHaveText('Query: 55');
       await expect(page.getByTestId('hash')).toHaveText('Hash: 55');
-      expect(rscRequests.length).toBe(prefetchedCount);
+      expect(rscRequests).toHaveLength(prefetchedCount);
+    });
+
+    test('router.prefetch accepts a structured target and push reuses it', async ({
+      page,
+    }) => {
+      const rscRequests: string[] = [];
+      page.on('request', (request) => {
+        const requestUrl = request.url();
+        if (requestUrl.includes('/RSC/')) {
+          rscRequests.push(requestUrl);
+        }
+      });
+
+      await page.goto(`http://localhost:${port}/dynamic`);
+      await waitForHydration(page);
+      const beforePrefetch = rscRequests.length;
+
+      await page.getByTestId('router-prefetch-structured').click();
+      await expect.poll(() => rscRequests.length).toBe(beforePrefetch + 1);
+      const prefetchedCount = rscRequests.length;
+
+      await page.getByTestId('router-push-structured').click();
+      await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
+      await expect(page.getByTestId('hash')).toHaveText('Hash: 77');
+      expect(rscRequests).toHaveLength(prefetchedCount);
     });
 
     test('router.push last call wins during fast consecutive pushes', async ({
@@ -173,6 +216,26 @@ test.describe('useRouter', () => {
       await expect(page.getByRole('heading', { name: 'Home' })).toBeHidden();
       await expect(page.getByRole('heading', { name: 'Bar' })).toBeVisible();
       expect(messages.some((msg) => msg.includes('Uncaught'))).toBe(false);
+    });
+
+    test('router.push preserves trailing-slash URL while keeping canonical path', async ({
+      page,
+    }) => {
+      await page.goto(`http://localhost:${port}/dynamic`);
+      await waitForHydration(page);
+      await page.getByTestId('router-push-static-trailing').click();
+      await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
+      await expect(page).toHaveURL(`http://localhost:${port}/static/`);
+      await expect(page.getByTestId('path')).toHaveText('Path: /static');
+    });
+
+    test('Link supports trailing-slash targets', async ({ page }) => {
+      await page.goto(`http://localhost:${port}/dynamic`);
+      await waitForHydration(page);
+      await page.getByTestId('link-static-trailing').click();
+      await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
+      await expect(page).toHaveURL(`http://localhost:${port}/static/`);
+      await expect(page.getByTestId('path')).toHaveText('Path: /static');
     });
   });
 
@@ -192,18 +255,18 @@ test.describe('useRouter', () => {
     test(`on dynamic pages`, async ({ page }) => {
       await page.goto(`http://localhost:${port}/dynamic`);
       await waitForHydration(page);
-      await page.click('text=Increment query');
+      await page.getByText('Increment query', { exact: true }).click();
       await expect(page.getByTestId('query')).toHaveText('Query: 1');
-      await page.click('text=Increment query (push)');
+      await page.locator('text=Increment query (push)').click();
       await expect(page.getByTestId('query')).toHaveText('Query: 2');
     });
 
     test(`on static pages`, async ({ page }) => {
       await page.goto(`http://localhost:${port}/static`);
       await waitForHydration(page);
-      await page.click('text=Increment query');
+      await page.getByText('Increment query', { exact: true }).click();
       await expect(page.getByTestId('query')).toHaveText('Query: 1');
-      await page.click('text=Increment query (push)');
+      await page.locator('text=Increment query (push)').click();
       await expect(page.getByTestId('query')).toHaveText('Query: 2');
     });
   });
@@ -224,18 +287,18 @@ test.describe('useRouter', () => {
     test(`on dynamic pages`, async ({ page }) => {
       await page.goto(`http://localhost:${port}/dynamic`);
       await waitForHydration(page);
-      await page.click('text=Increment hash');
+      await page.getByText('Increment hash', { exact: true }).click();
       await expect(page.getByTestId('hash')).toHaveText('Hash: 1');
-      await page.click('text=Increment hash (push)');
+      await page.locator('text=Increment hash (push)').click();
       await expect(page.getByTestId('hash')).toHaveText('Hash: 2');
     });
 
     test(`on static pages`, async ({ page }) => {
       await page.goto(`http://localhost:${port}/static`);
       await waitForHydration(page);
-      await page.click('text=Increment hash');
+      await page.getByText('Increment hash', { exact: true }).click();
       await expect(page.getByTestId('hash')).toHaveText('Hash: 1');
-      await page.click('text=Increment hash (push)');
+      await page.locator('text=Increment hash (push)').click();
       await expect(page.getByTestId('hash')).toHaveText('Hash: 2');
     });
   });
@@ -252,7 +315,7 @@ test.describe('useRouter', () => {
         }
       });
       await waitForHydration(page);
-      await page.click('text=Static router.push button');
+      await page.locator('text=Static router.push button').click();
       await expect(page.getByRole('heading', { name: 'Static' })).toBeVisible();
       expect(msgs).toEqual(['Route change started', 'Route change completed']);
     });

@@ -2,13 +2,15 @@
 slug: cloudflare
 title: Run Waku on Cloudflare
 description: How to integrate Waku with Cloudflare Workers and interact with Cloudflare bindings and other resources.
+category: Deployment
+order: 10
 ---
 
 ## Quick Start
 
 Waku comes "out of the box" with a custom adapter for [Cloudflare Workers](https://developers.cloudflare.com/workers/).
 
-Create your project with `npm create waku@latest -- --template 07_cloudflare` to use the starter template for Cloudflare Workers.
+Create your project with `npm create waku@latest -- --example https://github.com/wakujs/waku-examples/tree/main/fs-router/cloudflare` to use the starter example for Cloudflare Workers.
 
 Then use these commands:
 
@@ -21,7 +23,7 @@ Then use these commands:
 
 Waku integrates with Cloudflare Workers via [`@cloudflare/vite-plugin`](https://developers.cloudflare.com/workers/vite-plugin/). This plugin runs your code in the actual Cloudflare workerd runtime during both development and build, so Cloudflare bindings (D1, KV, etc.) work without additional shims.
 
-> `@cloudflare/vite-plugin` is optional. If you don't need Cloudflare-specific features like D1, KV, or other bindings, you can deploy to Cloudflare Workers without it — just use `waku/adapters/cloudflare` in your `src/waku.server.ts`.
+> `@cloudflare/vite-plugin` is optional. If you don't need Cloudflare-specific features like D1, KV, or other bindings, you can deploy to Cloudflare Workers without it; just use `waku/adapters/cloudflare` in your `src/waku.server.tsx`.
 
 Install `@cloudflare/vite-plugin` and [`wrangler`](https://www.npmjs.com/package/wrangler) as development dependencies:
 
@@ -29,16 +31,14 @@ Install `@cloudflare/vite-plugin` and [`wrangler`](https://www.npmjs.com/package
 npm install --save-dev @cloudflare/vite-plugin wrangler
 ```
 
-Create a `src/waku.server.ts` file that uses the Cloudflare adapter:
+Create a `src/waku.server.tsx` file that uses the Cloudflare adapter:
 
 ```ts
-// ./src/waku.server.ts
+// ./src/waku.server.tsx
 import { fsRouter } from 'waku';
 import adapter from 'waku/adapters/cloudflare';
 
-export default adapter(
-  fsRouter(import.meta.glob('./**/*.{tsx,ts}', { base: './pages' })),
-);
+export default adapter(fsRouter(import.meta.glob('./pages/**/*.{tsx,ts}')));
 ```
 
 Add `@cloudflare/vite-plugin` to your `waku.config.ts`:
@@ -56,9 +56,9 @@ export default defineConfig({
           include: ['hono/tiny'],
         },
         build: {
-          rollupOptions: {
+          rolldownOptions: {
             platform: 'neutral',
-          } as never,
+          },
         },
       },
       ssr: {
@@ -66,9 +66,9 @@ export default defineConfig({
           include: ['waku > rsc-html-stream/server'],
         },
         build: {
-          rollupOptions: {
+          rolldownOptions: {
             platform: 'neutral',
-          } as never,
+          },
         },
       },
     },
@@ -123,20 +123,22 @@ Note that the latest `nodejs_compat` mocks the Node `fs` module. Cloudflare does
 
 ## Setting Up TypeScript
 
-You can run `npx wrangler types` to generate a `worker-configuration.d.ts` file based on the settings in your `wrangler.jsonc`. This defines a global `Env` interface with your bindings. In the [Cloudflare example in the Waku GitHub repository](https://github.com/wakujs/waku/tree/main/examples/07_cloudflare), a package.json script is included to run this command and update the types: `pnpm run cf-typegen`. To ensure that your types are always up-to-date, make sure to run it after any changes to your `wrangler.jsonc` config file.
+You can run `npx wrangler types` to generate a `worker-configuration.d.ts` file based on the settings in your `wrangler.jsonc`. This defines a global `Env` interface with your bindings. In the [Cloudflare example in the Waku examples repository](https://github.com/wakujs/waku-examples/tree/main/fs-router/cloudflare), a package.json script is included to run this command and update the types: `pnpm run cf-typegen`. To ensure that your types are always up-to-date, make sure to run it after any changes to your `wrangler.jsonc` config file.
 
 ## Accessing Cloudflare Bindings, Execution Context, and Request/Response Objects
 
 Import from `cloudflare:workers` to access Cloudflare Workers bindings such as environment variables, D1 databases and KV namespaces. See [Cloudflare's documentation on Workers bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/) for more information.
 
+For general Waku request context usage, see [Request Context](/guides/request-context).
+
 > Note: Durable Objects cannot currently be defined in a Waku app. You can create Durable Objects in another Cloudflare Worker and connect to it via [service bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/) from your Waku app.
 
 ```ts
 import { env, waitUntil } from 'cloudflare:workers'; // eslint-disable-line import/no-unresolved
-import { unstable_getContext as getContext } from 'waku/server';
+import { unstable_getRequest as getRequest } from 'waku/router/server';
 
 const getData = async () => {
-  const { req } = getContext();
+  const req = getRequest();
   waitUntil(
     new Promise<void>((resolve) => {
       console.log('Waiting for 5 seconds');
@@ -164,31 +166,28 @@ The `@cloudflare/vite-plugin` configured in `waku.config.ts` runs your code in t
 
 ## Additional Handlers
 
-Waku supports defined additional [handlers](https://developers.cloudflare.com/workers/runtime-apis/handlers/) for your worker.
-Pass them to the adapter options in your waku.server.ts file:
+Waku supports defining additional [handlers](https://developers.cloudflare.com/workers/runtime-apis/handlers/) for your worker.
+Pass them to the adapter options in your waku.server.tsx file:
 
 ```ts
 import { fsRouter } from 'waku';
 import adapter from 'waku/adapters/cloudflare';
 
-export default adapter(
-  fsRouter(import.meta.glob('./**/*.{tsx,ts}', { base: './pages' })),
-  {
-    handlers: {
-      // Define additional Cloudflare Workers handlers here
-      // https://developers.cloudflare.com/workers/runtime-apis/handlers/
-      // async queue(
-      //   batch: MessageBatch,
-      //   _env: Env,
-      //   _ctx: ExecutionContext,
-      // ): Promise<void> {
-      //   for (const message of batch.messages) {
-      //     console.log('Received', message);
-      //   }
-      // },
-    } satisfies ExportedHandler<Env>,
-  },
-);
+export default adapter(fsRouter(import.meta.glob('./pages/**/*.{tsx,ts}')), {
+  handlers: {
+    // Define additional Cloudflare Workers handlers here
+    // https://developers.cloudflare.com/workers/runtime-apis/handlers/
+    // async queue(
+    //   batch: MessageBatch,
+    //   _env: Env,
+    //   _ctx: ExecutionContext,
+    // ): Promise<void> {
+    //   for (const message of batch.messages) {
+    //     console.log('Received', message);
+    //   }
+    // },
+  } satisfies ExportedHandler<Env>,
+});
 ```
 
 ## Static vs. Dynamic Routing and Fetching Assets
@@ -207,7 +206,7 @@ A configuration in the `wrangler.jsonc` file tells Cloudflare to route requests 
 }
 ```
 
-You can also access static assets from your server-side worker code in a server component, server function or Waku middleware. For example, if you want to fetch HTML from static assets to render:
+You can also access static assets from your server-side worker code in a server component, server function or middleware. For example, if you want to fetch HTML from static assets to render:
 
 ```ts
 import { env } from 'cloudflare:workers'; // eslint-disable-line import/no-unresolved
@@ -225,7 +224,7 @@ It is also possible to always run the worker before serving static assets. See t
 
 ### Custom Headers
 
-You can set response headers on the `res` object of the Waku context. Since Cloudflare supports response body streaming, server components might not be able to set headers if they were already sent in the response stream. Headers can be set from custom Waku middleware.
+You can set response headers from custom middleware on the Hono response (`c.res`). Since Cloudflare supports response body streaming, server components might not be able to set headers if they were already sent in the response stream.
 
 For static assets, add a [`_headers`](https://developers.cloudflare.com/workers/static-assets/headers/#custom-headers) file to the root of your `public` folder to set custom headers for static assets.
 
@@ -255,16 +254,15 @@ To do this, create a `wrangler.jsonc` file with the following content:
 }
 ```
 
-and a `src/waku.server.ts` file that uses the Cloudflare adapter with the `static: true` option:
+and a `src/waku.server.tsx` file that uses the Cloudflare adapter with the `static: true` option:
 
 ```ts
 import { fsRouter } from 'waku';
 import adapter from 'waku/adapters/cloudflare';
 
-export default adapter(
-  fsRouter(import.meta.glob('./**/*.{tsx,ts}', { base: './pages' })),
-  { static: true },
-);
+export default adapter(fsRouter(import.meta.glob('./pages/**/*.{tsx,ts}')), {
+  static: true,
+});
 ```
 
 You must also make sure that all of your pages and layouts are defined as static by exporting a getConfig function that specifies `render: 'static'`. For example, in `./src/pages/index.tsx`:

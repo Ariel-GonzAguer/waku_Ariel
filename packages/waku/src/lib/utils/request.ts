@@ -2,6 +2,8 @@ import type { ReactFormState } from 'react-dom/client';
 import type { Config } from '../../config.js';
 import type { Unstable_HandleRequest as HandleRequest } from '../types.js';
 import { decodeFuncId, decodeRscPath } from '../utils/rsc-path.js';
+import { createCustomError } from './custom-errors.js';
+import { ETAGS_HEADER, parseClientEtags } from './etags.js';
 import { removeBase } from './path.js';
 
 type HandleRequestInput = Parameters<HandleRequest>[0];
@@ -12,7 +14,7 @@ export async function getInput(
   temporaryReferences: unknown,
   decodeReply: (
     body: string | FormData,
-    options?: unknown,
+    options?: object,
   ) => Promise<unknown[]>,
   decodeAction: (body: FormData) => Promise<() => Promise<void>>,
   decodeFormState: (
@@ -24,6 +26,7 @@ export async function getInput(
   const url = new URL(req.url);
   const pathname = removeBase(url.pathname, config.basePath);
   const rscPathPrefix = '/' + config.rscBase + '/';
+  const etags = parseClientEtags(req.headers.get(ETAGS_HEADER));
   let rscPath: string | undefined;
   let input: HandleRequestInput;
   if (pathname.startsWith(rscPathPrefix)) {
@@ -31,20 +34,23 @@ export async function getInput(
     // server action: js
     const actionId = decodeFuncId(rscPath);
     if (actionId) {
+      validateServerActionRequest(req);
       const body = await getActionBody(req);
       const args = await decodeReply(body, { temporaryReferences });
       const action = await loadServerAction(actionId);
       input = {
         type: 'function',
-        fn: action as any,
+        fn: action as never,
         args,
         pathname,
         req,
+        etags,
       };
     } else {
       // client RSC request
       let rscParams: unknown = url.searchParams;
       if (req.body) {
+        validateServerActionRequest(req);
         const body = await getActionBody(req);
         rscParams = await decodeReply(body, {
           temporaryReferences,
@@ -56,6 +62,7 @@ export async function getInput(
         rscParams,
         pathname,
         req,
+        etags,
       };
     }
   } else if (req.method === 'POST') {
@@ -65,6 +72,7 @@ export async function getInput(
       contentType.startsWith('multipart/form-data')
     ) {
       // server action: no js (progressive enhancement)
+      validateServerActionRequest(req);
       input = {
         type: 'action',
         fn: async () => {
@@ -75,6 +83,7 @@ export async function getInput(
         },
         pathname,
         req,
+        etags,
       };
     } else {
       // POST API request
@@ -82,6 +91,7 @@ export async function getInput(
         type: 'custom',
         pathname,
         req,
+        etags,
       };
     }
   } else {
@@ -90,9 +100,34 @@ export async function getInput(
       type: 'custom',
       pathname,
       req,
+      etags,
     };
   }
   return input;
+}
+
+function validateServerActionRequest(req: Request) {
+  if (req.method !== 'POST') {
+    throw createCustomError('Method Not Allowed', { status: 405 });
+  }
+  const origin = req.headers.get('origin');
+  if (origin) {
+    if (origin === 'null') {
+      throw createCustomError('Forbidden', { status: 403 });
+    }
+    const requestOrigin = new URL(req.url).origin;
+    let originUrl: URL;
+    try {
+      originUrl = new URL(origin);
+    } catch {
+      throw createCustomError('Forbidden', { status: 403 });
+    }
+    if (originUrl.origin !== requestOrigin) {
+      throw createCustomError('Forbidden', { status: 403 });
+    }
+  } else if (req.headers.get('sec-fetch-site') === 'cross-site') {
+    throw createCustomError('Forbidden', { status: 403 });
+  }
 }
 
 async function getActionBody(req: Request) {

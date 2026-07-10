@@ -1,23 +1,31 @@
 import { createElement } from 'react';
 import type { FunctionComponent, ReactElement, ReactNode } from 'react';
-import { getGrouplessPath } from '../lib/utils/create-pages.js';
-import {
-  getPathMapping,
-  joinPath,
-  parseExactPath,
-  parsePathWithSlug,
-  pathSpecAsString,
-} from '../lib/utils/path.js';
-import type { PathSpec } from '../lib/utils/path.js';
 import { Children, Slot } from '../minimal/client.js';
+import {
+  unstable_createCustomError as createCustomError,
+  unstable_getGrouplessPath as getGrouplessPath,
+} from '../minimal/server.js';
 import { ErrorBoundary } from '../router/client.js';
 import type {
   AnyPage,
   GetSlugs,
   PropsForPages,
+  RouteParams,
+  Unstable_SearchCodec,
 } from './create-pages-utils/inferred-path-types.js';
+import {
+  countSlugsAndWildcards,
+  parseExactPath,
+} from './create-pages-utils/path-spec.js';
 import { unstable_defineRouter } from './define-router.js';
-import type { ApiHandler } from './define-router.js';
+import type { ApiHandler, HandlerInterceptor } from './define-router.js';
+import {
+  getPathMapping,
+  parsePathWithSlug,
+  pathSpecAsString,
+} from './isomorphic-utils/path-spec.js';
+import type { PathSpec } from './isomorphic-utils/path-spec.js';
+import { pathnameToRoutePath } from './isomorphic-utils/route-path.js';
 
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Methods
 export const METHODS = [
@@ -45,6 +53,51 @@ export const pathMappingWithoutGroups: typeof getPathMapping = (
 
 const sanitizeSlug = (slug: string) => slug.replace(/ /g, '-');
 
+const normalizeStaticPaths = (
+  staticPaths: readonly (string | readonly string[])[],
+): string[][] =>
+  staticPaths.map((item) =>
+    (Array.isArray(item) ? item : [item]).map(sanitizeSlug),
+  );
+
+const assertStaticPathArity = (
+  staticSegments: readonly string[],
+  slugCount: number,
+  wildcardCount: number,
+) => {
+  if (staticSegments.length !== slugCount && wildcardCount === 0) {
+    throw new Error('staticPaths does not match with slug pattern');
+  }
+};
+
+const getPageSlotId = (routePath: string) => `page:${routePath}`;
+const getLayoutSlotId = (layoutIdPath: string) => `layout:${layoutIdPath}`;
+
+const parseSearchOrThrow = (
+  codec: Unstable_SearchCodec<any>,
+  query: string,
+): Record<string, unknown> => {
+  try {
+    return codec.parse(query);
+  } catch (cause) {
+    const err = createCustomError('Bad Request', { status: 400 });
+    err.cause = cause;
+    throw err;
+  }
+};
+
+const forEachConcreteStaticPath = (
+  routePathSpec: PathSpec,
+  staticPathsInput: readonly (string | readonly string[])[],
+  fn: (concrete: ReturnType<typeof expandStaticRoutePath>) => void,
+) => {
+  const { numSlugs, numWildcards } = countSlugsAndWildcards(routePathSpec);
+  for (const staticSegments of normalizeStaticPaths(staticPathsInput)) {
+    assertStaticPathArity(staticSegments, numSlugs, numWildcards);
+    fn(expandStaticRoutePath(routePathSpec, staticSegments));
+  }
+};
+
 // createPages API (a wrapper around unstable_defineRouter)
 
 /** Assumes that the path is a part of a slug path. */
@@ -60,11 +113,14 @@ export type IsValidPathInSlugPath<T> = T extends `/${infer L}/${infer R}`
     ? IsValidPathItem<U>
     : false;
 /** Checks if a particular slug name exists in a path. */
-export type HasSlugInPath<T, K extends string> = T extends `/[${K}]/${infer _}`
+export type HasSlugInPath<
+  T,
+  K extends string,
+> = T extends `/${string}[${K}]${string}/${infer _Rest}`
   ? true
   : T extends `/${infer _}/${infer U}`
     ? HasSlugInPath<`/${U}`, K>
-    : T extends `/[${K}]`
+    : T extends `/${string}[${K}]${string}`
       ? true
       : false;
 
@@ -121,6 +177,20 @@ export type PathWithWildcard<
   WildSlugKey extends string,
 > = PathWithSlug<Path, SlugKey | `...${WildSlugKey}`>;
 
+/**
+ * Returns a `dynamic` slot's element tag (etag). While the tag is unchanged the
+ * client reuses its cached element instead of receiving it again. Only consulted
+ * for dynamic slots.
+ *
+ * - Opaque to Waku; compared with `===`.
+ * - Must change whenever the rendered content would.
+ * - Keep it a short ASCII string (a hash or version): the client echoes its
+ *   tags in a header. A non-header-safe or empty value is treated as no tag.
+ * - Return `undefined` for no tag: the element is always sent, overriding the
+ *   client's cache for the slot.
+ */
+type GetEtag<Props> = (props: Props) => Promise<string | undefined>;
+
 export type CreatePage = <
   Path extends string,
   SlugKey extends string,
@@ -151,6 +221,9 @@ export type CreatePage = <
         path: PathWithWildcard<Path, SlugKey, WildSlugKey>;
         component: FunctionComponent<PropsForPages<Path>>;
       }
+    | {
+        component: null; // For build-time pruning
+      }
   ) & {
     unstable_disableSSR?: boolean;
     /**
@@ -163,24 +236,62 @@ export type CreatePage = <
      * This is _required_ to send the slices along with the component.
      */
     slices?: Slices;
+    /**
+     * Source file path of the page module, relative to `<rootDir>/<srcDir>`
+     * (e.g. `pages/foo.tsx`). When set, the framework can prune the module's
+     * chunks from the runtime server bundle if the route is fully static.
+     */
+    unstable_sourceFile?: string | undefined;
+    /**
+     * Per-render element tag (etag) for a `dynamic` page. Ignored for `static`
+     * pages.
+     */
+    unstable_getEtag?: GetEtag<PropsForPages<Path>>;
+    /**
+     * Bring-your-own search-params codec for this route. The server parses the
+     * `query` with it (rejecting a malformed query as 400 and injecting a typed
+     * `search` prop); its `id` is sent to the client to resolve the same codec
+     * for `useSearch`/`push`. The route's `search` type is declared separately
+     * via the `SearchCodecsConfig` augmentation (or fs-router typegen).
+     */
+    unstable_searchCodec?: Unstable_SearchCodec<any>;
   },
 ) => Omit<
-  Exclude<typeof page, { path: never } | { render: never }>,
+  Extract<
+    Exclude<typeof page, { path: never } | { render: never }>,
+    { render: 'static' | 'dynamic' }
+  >,
   'unstable_disableSSR'
 >;
 
 export type CreateLayout = <Path extends string>(
-  layout:
+  layout: (
     | {
         render: 'dynamic';
         path: Path;
-        component: FunctionComponent<{ children: ReactNode }>;
+        component: FunctionComponent<
+          { children: ReactNode } & RouteParams<Path>
+        >;
+        unstable_sourceFile?: string | undefined;
       }
     | {
         render: 'static';
         path: Path;
-        component: FunctionComponent<{ children: ReactNode }>;
-      },
+        component: FunctionComponent<
+          { children: ReactNode } & RouteParams<Path>
+        >;
+        unstable_sourceFile?: string | undefined;
+      }
+    | {
+        component: null; // For build-time pruning
+      }
+  ) & {
+    /**
+     * Per-render element tag (etag) for a `dynamic` layout. Ignored for `static`
+     * layouts.
+     */
+    unstable_getEtag?: GetEtag<RouteParams<Path>>;
+  },
 ) => void;
 
 export type CreateApi = <Path extends string>(
@@ -191,6 +302,7 @@ export type CreateApi = <Path extends string>(
         method: 'GET';
         handler: ApiHandler;
         staticPaths?: (string | string[])[] | undefined;
+        unstable_sourceFile?: string | undefined;
       }
     | {
         render: 'dynamic';
@@ -200,21 +312,88 @@ export type CreateApi = <Path extends string>(
          * Named methods will take precedence over `all`.
          */
         handlers: Partial<Record<Method | 'all', ApiHandler>>;
+        unstable_sourceFile?: string | undefined;
+      }
+    | {
+        render: 'static';
+        handler: null; // For build-time pruning
+      }
+    | {
+        render: 'dynamic';
+        handlers: null; // For build-time pruning
       },
 ) => void;
 
-export type CreateSlice = <ID extends string>(slice: {
-  render: 'static' | 'dynamic';
-  id: ID;
-  component: FunctionComponent<{ children: ReactNode }>;
-}) => void;
+type SlugPropsFromId<ID extends string> =
+  GetSlugs<`/${ID}`> extends never[]
+    ? {}
+    : GetSlugs<`/${ID}`> extends string[]
+      ? { [K in GetSlugs<`/${ID}`>[number]]: string }
+      : {};
+
+export type CreateSlice = <
+  ID extends string,
+  StaticPaths extends StaticSlugRoutePaths<`/${ID}`>,
+>(
+  slice: (
+    | {
+        render: 'dynamic';
+        id: ID;
+        component: FunctionComponent<
+          { children: ReactNode } & SlugPropsFromId<ID>
+        >;
+        unstable_sourceFile?: string | undefined;
+      }
+    | {
+        // Static slice without a slug in its id.
+        render: 'static';
+        id: PathWithoutSlug<`/${ID}`> extends never ? never : ID;
+        component: FunctionComponent<{ children: ReactNode }>;
+        unstable_sourceFile?: string | undefined;
+      }
+    | {
+        // Static slice with a slug — staticPaths is required and
+        // enumerates the concrete slug values to pre-build.
+        render: 'static';
+        id: PathWithStaticSlugs<`/${ID}`> extends never ? never : ID;
+        component: FunctionComponent<
+          { children: ReactNode } & SlugPropsFromId<ID>
+        >;
+        staticPaths: StaticPaths;
+        unstable_sourceFile?: string | undefined;
+      }
+    | {
+        component: null; // For build-time pruning
+      }
+  ) & {
+    /**
+     * Per-render element tag (etag) for a `dynamic` slice. Ignored for `static`
+     * slices.
+     */
+    unstable_getEtag?: GetEtag<SlugPropsFromId<ID>>;
+  },
+) => void;
 
 type RootItem = {
   render: 'static' | 'dynamic';
   component: FunctionComponent<{ children: ReactNode }>;
+  unstable_sourceFile?: string | undefined;
+  /**
+   * Per-render element tag (etag) for a `dynamic` root. Ignored for a `static`
+   * root. The root takes no props, so the getter is parameterless.
+   */
+  unstable_getEtag?: () => Promise<string | undefined>;
 };
 
-export type CreateRoot = (root: RootItem) => void;
+export type CreateRoot = (
+  root:
+    | RootItem
+    | {
+        component: null; // For build-time pruning
+      },
+) => void;
+
+export type CreateInterceptor = (interceptor: HandlerInterceptor) => void;
 
 /**
  * Root component for all pages
@@ -246,13 +425,6 @@ const createNestedElements = (
       createElement(element.component, element.props, result),
     children,
   );
-
-type ComponentList = {
-  render: 'static' | 'dynamic';
-  component: FunctionComponent<any>;
-}[];
-
-type ComponentEntry = FunctionComponent<any> | ComponentList;
 
 const routePriorityComparator = (
   a: {
@@ -314,85 +486,117 @@ export const createPages = <
     createRoot: CreateRoot;
     createApi: CreateApi;
     createSlice: CreateSlice;
+    createInterceptor: CreateInterceptor;
   }) => Promise<AllPages>,
+  options?: {
+    unstable_skipBuild?: (routePath: string) => boolean;
+  },
 ) => {
   let configured = false;
 
   // layout lookups retain (group) path and pathMaps store without group
   // paths are stored without groups to easily detect duplicates
-  const groupPathLookup = new Map<string, string>();
-  const staticPathMap = new Map<
+  const groupedRoutePathByRoutePath = new Map<string, string>();
+  const staticPageEntryByRoutePath = new Map<
     string,
-    { literalSpec: PathSpec; originalSpec?: PathSpec }
+    {
+      concretePathSpec: PathSpec;
+      pathPatternSpec?: PathSpec;
+      noSsr: boolean;
+      sourceFile?: string | undefined;
+    }
   >();
-  const dynamicPagePathMap = new Map<string, [PathSpec, ComponentEntry]>();
-  const wildcardPagePathMap = new Map<string, [PathSpec, ComponentEntry]>();
-  const dynamicLayoutPathMap = new Map<string, [PathSpec, ComponentEntry]>();
-  const apiPathMap = new Map<
-    string, // `${method} ${path}`
+  type DynamicPageEntry<Props = any> = {
+    routePathSpec: PathSpec;
+    component: FunctionComponent<Props>;
+    noSsr: boolean;
+    sourceFile?: string | undefined;
+    getEtag?: GetEtag<Props> | undefined;
+    searchCodec?: Unstable_SearchCodec<any> | undefined;
+  };
+  type LayoutEntry<Props = any> = {
+    routePathSpec: PathSpec;
+    component: FunctionComponent<{ children: ReactNode } & Props>;
+    sourceFile?: string | undefined;
+    getEtag?: GetEtag<Props> | undefined;
+  };
+  const dynamicPageEntryByRoutePath = new Map<string, DynamicPageEntry>();
+  const wildcardPageEntryByRoutePath = new Map<string, DynamicPageEntry>();
+  const dynamicLayoutEntryByRoutePath = new Map<string, LayoutEntry>();
+  const apiEntryByRoutePath = new Map<
+    string,
     {
       render: 'static' | 'dynamic';
-      pathSpec: PathSpec;
+      routePathSpec: PathSpec;
       handlers: Partial<Record<Method | 'all', ApiHandler>>;
+      staticParams?: Record<string, string | string[]>;
+      sourceFile?: string | undefined;
     }
   >();
-  const staticComponentMap = new Map<string, FunctionComponent<any>>();
-  const getStaticLayout = (id: string) =>
-    staticComponentMap.get(joinPath(id, 'layout').slice(1));
-  const getDynamicLayout = (segment: string) =>
-    dynamicLayoutPathMap.get(segment)?.[1];
-  const slicePathMap = new Map<string, string[]>();
-  const sliceIdMap = new Map<
+  const staticComponentById = new Map<
     string,
-    {
-      component: FunctionComponent<any>;
-      isStatic: boolean;
-    }
+    { component: FunctionComponent<any>; sourceFile?: string | undefined }
   >();
-  let rootItem: RootItem | undefined = undefined;
-  const noSsrSet = new WeakSet<PathSpec>();
-
-  const pagePathExists = (path: string) => {
-    for (const pathKey of apiPathMap.keys()) {
-      const [_m, p] = pathKey.split(' ');
-      if (p === path) {
-        return true;
-      }
-    }
-    return (
-      staticPathMap.has(path) ||
-      dynamicPagePathMap.has(path) ||
-      wildcardPagePathMap.has(path)
-    );
+  const getStaticComponentId = (routePath: string, kind: 'page' | 'layout') =>
+    (routePath + '/' + kind).slice(1);
+  const getStaticLayout = (id: string) =>
+    staticComponentById.get(getStaticComponentId(id, 'layout'))?.component;
+  const sliceIdsByRoutePath = new Map<string, string[]>();
+  type SliceEntry<Props = any> = {
+    component: FunctionComponent<{ children?: ReactNode } & Props>;
+    isStatic: boolean;
+    sourceFile?: string | undefined;
+    getEtag?: GetEtag<Props> | undefined;
   };
+  const sliceEntryById = new Map<string, SliceEntry>();
+  let rootItem: RootItem | undefined = undefined;
+
+  const pagePathExists = (path: string) =>
+    apiEntryByRoutePath.has(path) ||
+    staticPageEntryByRoutePath.has(path) ||
+    dynamicPageEntryByRoutePath.has(path) ||
+    wildcardPageEntryByRoutePath.has(path);
 
   /** Creates a function to map pathname to component props */
   const createPathPropsMapper = (path: string) => {
-    const layoutMatchPath = groupPathLookup.get(path) ?? path;
-    const pathSpec = parsePathWithSlug(layoutMatchPath);
-    return (pathname: string) => pathMappingWithoutGroups(pathSpec, pathname);
+    const layoutMatchPath = groupedRoutePathByRoutePath.get(path) ?? path;
+    const routePathSpec = parsePathWithSlug(layoutMatchPath);
+    return (pathname: string) =>
+      pathMappingWithoutGroups(routePathSpec, pathname);
+  };
+
+  const createLayoutPropsMapper = (layoutPath: string) => {
+    const routePathSpec = parsePathWithSlug(layoutPath);
+    const numSegments = routePathSpec.filter(
+      (segment) =>
+        !(segment.type === 'literal' && segment.name.startsWith('(')),
+    ).length;
+    return (routePath: string) => {
+      const layoutRoutePath =
+        '/' +
+        routePath.split('/').filter(Boolean).slice(0, numSegments).join('/');
+      return pathMappingWithoutGroups(routePathSpec, layoutRoutePath) ?? {};
+    };
+  };
+
+  const getLayoutIdPath = (layoutPath: string, routePath: string): string => {
+    const numSegments = parsePathWithSlug(layoutPath).length;
+    return (
+      '/' + routePath.split('/').filter(Boolean).slice(0, numSegments).join('/')
+    );
   };
 
   /** Builds the routeElement renderer from layouts and page slots */
   const buildRouteElement = (
-    layoutPaths: string[],
+    layouts: { layoutPath: string; layoutIdPath: string }[],
     path: string,
-    pageComponent: ComponentEntry,
   ) => {
-    const layouts = layoutPaths.map((lPath) => ({
+    const layoutElements = layouts.map(({ layoutIdPath }) => ({
       component: Slot,
-      props: { id: `layout:${lPath}` },
+      props: { id: getLayoutSlotId(layoutIdPath) },
     }));
-    const finalPageChildren = Array.isArray(pageComponent) ? (
-      <>
-        {pageComponent.map((_comp, order) => (
-          <Slot id={`page:${path}:${order}`} key={`page:${path}:${order}`} />
-        ))}
-      </>
-    ) : (
-      <Slot id={`page:${path}`} />
-    );
-    return () => createNestedElements(layouts, finalPageChildren);
+    return () =>
+      createNestedElements(layoutElements, <Slot id={getPageSlotId(path)} />);
   };
 
   /** Renders the root component */
@@ -406,14 +610,13 @@ export const createPages = <
   const registerStaticComponent = (
     id: string,
     component: FunctionComponent<any>,
+    sourceFile?: string,
   ) => {
-    if (
-      staticComponentMap.has(id) &&
-      staticComponentMap.get(id) !== component
-    ) {
+    const existing = staticComponentById.get(id);
+    if (existing && existing.component !== component) {
       throw new Error(`Duplicated component for: ${id}`);
     }
-    staticComponentMap.set(id, component);
+    staticComponentById.set(id, { component, sourceFile });
   };
 
   const isAllElementsStatic = (
@@ -421,97 +624,156 @@ export const createPages = <
   ) => Object.values(elements).every((element) => element.isStatic);
 
   const isAllSlicesStatic = (path: string) =>
-    (slicePathMap.get(path) || []).every(
-      (sliceId) => sliceIdMap.get(sliceId)?.isStatic,
-    );
+    sliceIdsByRoutePath
+      .get(path)!
+      .every((sliceId) => sliceEntryById.get(sliceId)?.isStatic);
 
   const createPage: CreatePage = (page) => {
     if (configured) {
       throw new Error('createPage no longer available');
     }
-    if (pagePathExists(page.path)) {
+    if (!page.component) {
+      return page as Extract<
+        Exclude<typeof page, { path: never } | { render: never }>,
+        { render: 'static' | 'dynamic' }
+      >;
+    }
+    const pageRoutePath = pathnameToRoutePath(page.path);
+    if (pagePathExists(pageRoutePath)) {
       throw new Error(`Duplicated path: ${page.path}`);
     }
 
-    const pathSpec = parsePathWithSlug(page.path);
-    const { numSlugs, numWildcards } = getSlugsAndWildcards(pathSpec);
-    if (page.unstable_disableSSR) {
-      noSsrSet.add(pathSpec);
+    const routePathSpec = parsePathWithSlug(pageRoutePath);
+    const { numSlugs, numWildcards } = countSlugsAndWildcards(routePathSpec);
+    const noSsr = page.unstable_disableSSR ?? false;
+    const slices = page.slices || [];
+    const sourceFile = page.unstable_sourceFile;
+    const getEtag = page.unstable_getEtag;
+    const searchCodec = page.unstable_searchCodec;
+    if (searchCodec && page.render === 'static') {
+      throw new Error(
+        `unstable_searchCodec is not supported on a static route (${page.path}); search params need a per-request query, so use render: 'dynamic'.`,
+      );
     }
 
-    if (page.exactPath) {
-      const spec = parseExactPath(page.path);
+    const registerPageWithExactPath = () => {
+      const routePath = pageRoutePath;
+      const spec = parseExactPath(routePath);
       if (page.render === 'static') {
-        staticPathMap.set(page.path, {
-          literalSpec: spec,
+        staticPageEntryByRoutePath.set(routePath, {
+          concretePathSpec: spec,
+          noSsr,
+          sourceFile,
         });
-        const id = joinPath(page.path, 'page').replace(/^\//, '');
-        if (page.component) {
-          registerStaticComponent(id, page.component);
-        }
-      } else if (page.component) {
-        dynamicPagePathMap.set(page.path, [spec, page.component]);
+        const id = getStaticComponentId(routePath, 'page');
+        registerStaticComponent(id, page.component, sourceFile);
       } else {
-        dynamicPagePathMap.set(page.path, [spec, []]);
+        dynamicPageEntryByRoutePath.set(routePath, {
+          routePathSpec: spec,
+          component: page.component,
+          noSsr,
+          sourceFile,
+          getEtag,
+          searchCodec,
+        });
       }
-    } else if (page.render === 'static' && numSlugs === 0) {
-      const pagePath = getGrouplessPath(page.path);
-      staticPathMap.set(pagePath, {
-        literalSpec: pathSpec,
+      sliceIdsByRoutePath.set(routePath, slices);
+    };
+
+    const registerStaticPageWithoutSlugs = () => {
+      const routePath = pathnameToRoutePath(getGrouplessPath(page.path));
+      staticPageEntryByRoutePath.set(routePath, {
+        concretePathSpec: routePathSpec,
+        noSsr,
+        sourceFile,
       });
-      const id = joinPath(pagePath, 'page').replace(/^\//, '');
-      if (pagePath !== page.path) {
-        groupPathLookup.set(pagePath, page.path);
+      const id = getStaticComponentId(routePath, 'page');
+      if (routePath !== pageRoutePath) {
+        groupedRoutePathByRoutePath.set(routePath, pageRoutePath);
       }
-      if (page.component) {
-        registerStaticComponent(id, page.component);
+      registerStaticComponent(id, page.component, sourceFile);
+      sliceIdsByRoutePath.set(routePath, slices);
+    };
+
+    const registerStaticPageWithSlugs = (
+      staticPathsInput: readonly (string | readonly string[])[],
+    ) => {
+      forEachConcreteStaticPath(
+        routePathSpec,
+        staticPathsInput,
+        ({ concretePath, pathItems, mapping }) => {
+          const routePath = pathnameToRoutePath(getGrouplessPath(concretePath));
+          const concretePathSpec: PathSpec = pathItems.map((name) => ({
+            type: 'literal',
+            name,
+          }));
+          staticPageEntryByRoutePath.set(routePath, {
+            concretePathSpec,
+            pathPatternSpec: routePathSpec,
+            noSsr,
+            sourceFile,
+          });
+          const concreteRoutePath = pathnameToRoutePath(concretePath);
+          if (routePath !== concreteRoutePath) {
+            groupedRoutePathByRoutePath.set(routePath, concreteRoutePath);
+          }
+          const id = getStaticComponentId(routePath, 'page');
+          const WrappedComponent = (props: Record<string, unknown>) =>
+            createElement(page.component as never, { ...props, ...mapping });
+          registerStaticComponent(id, WrappedComponent, sourceFile);
+          sliceIdsByRoutePath.set(routePath, slices);
+        },
+      );
+    };
+
+    const registerDynamicPageWithoutWildcard = () => {
+      const routePath = pathnameToRoutePath(getGrouplessPath(page.path));
+      if (routePath !== pageRoutePath) {
+        groupedRoutePathByRoutePath.set(routePath, pageRoutePath);
       }
+      dynamicPageEntryByRoutePath.set(routePath, {
+        routePathSpec,
+        component: page.component,
+        noSsr,
+        sourceFile,
+        getEtag,
+        searchCodec,
+      });
+      sliceIdsByRoutePath.set(routePath, slices);
+    };
+
+    const registerDynamicPageWithWildcard = () => {
+      const routePath = pathnameToRoutePath(getGrouplessPath(page.path));
+      if (routePath !== pageRoutePath) {
+        groupedRoutePathByRoutePath.set(routePath, pageRoutePath);
+      }
+      wildcardPageEntryByRoutePath.set(routePath, {
+        routePathSpec,
+        component: page.component,
+        noSsr,
+        sourceFile,
+        getEtag,
+        searchCodec,
+      });
+      sliceIdsByRoutePath.set(routePath, slices);
+    };
+
+    if (page.exactPath) {
+      registerPageWithExactPath();
+    } else if (page.render === 'static' && numSlugs === 0) {
+      registerStaticPageWithoutSlugs();
     } else if (
       page.render === 'static' &&
       numSlugs > 0 &&
       'staticPaths' in page
     ) {
-      const staticPaths = page.staticPaths.map((item) =>
-        (Array.isArray(item) ? item : [item]).map(sanitizeSlug),
-      );
-      for (const staticPath of staticPaths) {
-        if (staticPath.length !== numSlugs && numWildcards === 0) {
-          throw new Error('staticPaths does not match with slug pattern');
-        }
-        const { definedPath, pathItems, mapping } = expandStaticPathSpec(
-          pathSpec,
-          staticPath,
-        );
-        const pagePath = getGrouplessPath(definedPath);
-        staticPathMap.set(pagePath, {
-          literalSpec: pathItems.map((name) => ({ type: 'literal', name })),
-          originalSpec: pathSpec,
-        });
-        if (pagePath !== definedPath) {
-          groupPathLookup.set(pagePath, definedPath);
-        }
-        const id = joinPath(pagePath, 'page').replace(/^\//, '');
-        const WrappedComponent = (props: Record<string, unknown>) =>
-          createElement(page.component as any, { ...props, ...mapping });
-        registerStaticComponent(id, WrappedComponent);
-      }
+      registerStaticPageWithSlugs(page.staticPaths);
     } else if (page.render === 'dynamic' && numWildcards === 0) {
-      const pagePath = getGrouplessPath(page.path);
-      if (pagePath !== page.path) {
-        groupPathLookup.set(pagePath, page.path);
-      }
-      dynamicPagePathMap.set(pagePath, [pathSpec, page.component]);
+      registerDynamicPageWithoutWildcard();
     } else if (page.render === 'dynamic' && numWildcards === 1) {
-      const pagePath = getGrouplessPath(page.path);
-      if (pagePath !== page.path) {
-        groupPathLookup.set(pagePath, page.path);
-      }
-      wildcardPagePathMap.set(pagePath, [pathSpec, page.component]);
+      registerDynamicPageWithWildcard();
     } else {
       throw new Error('Invalid page configuration ' + JSON.stringify(page));
-    }
-    if (page.slices?.length) {
-      slicePathMap.set(page.path, page.slices);
     }
     return page as Exclude<typeof page, { path: never } | { render: never }>;
   };
@@ -520,15 +782,26 @@ export const createPages = <
     if (configured) {
       throw new Error('createLayout no longer available');
     }
+    if (!layout.component) {
+      return;
+    }
+    const routePath = pathnameToRoutePath(layout.path);
+    const sourceFile = layout.unstable_sourceFile;
+    const getEtag = layout.unstable_getEtag;
     if (layout.render === 'static') {
-      const id = joinPath(layout.path, 'layout').replace(/^\//, '');
-      registerStaticComponent(id, layout.component);
+      const id = getStaticComponentId(routePath, 'layout');
+      registerStaticComponent(id, layout.component, sourceFile);
     } else if (layout.render === 'dynamic') {
-      if (dynamicLayoutPathMap.has(layout.path)) {
+      if (dynamicLayoutEntryByRoutePath.has(routePath)) {
         throw new Error(`Duplicated dynamic path: ${layout.path}`);
       }
-      const pathSpec = parsePathWithSlug(layout.path);
-      dynamicLayoutPathMap.set(layout.path, [pathSpec, layout.component]);
+      const routePathSpec = parsePathWithSlug(routePath);
+      dynamicLayoutEntryByRoutePath.set(routePath, {
+        routePathSpec,
+        component: layout.component,
+        sourceFile,
+        getEtag,
+      });
     } else {
       throw new Error('Invalid layout configuration');
     }
@@ -538,45 +811,58 @@ export const createPages = <
     if (configured) {
       throw new Error('createApi no longer available');
     }
-    if (apiPathMap.has(options.path)) {
+    if (options.render === 'static') {
+      if (!options.handler) {
+        return;
+      }
+    } else {
+      if (!options.handlers || !Object.values(options.handlers).some(Boolean)) {
+        return;
+      }
+    }
+    const routePath = pathnameToRoutePath(options.path);
+    const sourceFile = options.unstable_sourceFile;
+    if (pagePathExists(routePath)) {
       throw new Error(`Duplicated api path: ${options.path}`);
     }
-    const pathSpec = parsePathWithSlug(options.path);
+    const routePathSpec = parsePathWithSlug(routePath);
     if (options.render === 'static') {
-      const { numSlugs, numWildcards } = getSlugsAndWildcards(pathSpec);
+      const { numSlugs } = countSlugsAndWildcards(routePathSpec);
       if (numSlugs > 0 && options.staticPaths) {
-        const staticPaths = options.staticPaths.map((item) =>
-          (Array.isArray(item) ? item : [item]).map(sanitizeSlug),
+        forEachConcreteStaticPath(
+          routePathSpec,
+          options.staticPaths,
+          ({ concretePath, pathItems, mapping }) => {
+            const concreteRoutePath = pathnameToRoutePath(concretePath);
+            if (pagePathExists(concreteRoutePath)) {
+              throw new Error(`Duplicated api path: ${concretePath}`);
+            }
+            apiEntryByRoutePath.set(concreteRoutePath, {
+              render: 'static',
+              routePathSpec: pathItems.map((name) => ({
+                type: 'literal',
+                name,
+              })),
+              handlers: { GET: options.handler },
+              staticParams: mapping,
+              sourceFile,
+            });
+          },
         );
-        for (const staticPath of staticPaths) {
-          if (staticPath.length !== numSlugs && numWildcards === 0) {
-            throw new Error('staticPaths does not match with slug pattern');
-          }
-          const { definedPath, pathItems } = expandStaticPathSpec(
-            pathSpec,
-            staticPath,
-          );
-          if (apiPathMap.has(definedPath)) {
-            throw new Error(`Duplicated api path: ${definedPath}`);
-          }
-          apiPathMap.set(definedPath, {
-            render: 'static',
-            pathSpec: pathItems.map((name) => ({ type: 'literal', name })),
-            handlers: { GET: options.handler },
-          });
-        }
       } else {
-        apiPathMap.set(options.path, {
+        apiEntryByRoutePath.set(routePath, {
           render: 'static',
-          pathSpec,
+          routePathSpec,
           handlers: { GET: options.handler },
+          sourceFile,
         });
       }
     } else {
-      apiPathMap.set(options.path, {
+      apiEntryByRoutePath.set(routePath, {
         render: 'dynamic',
-        pathSpec,
+        routePathSpec,
         handlers: options.handlers,
+        sourceFile,
       });
     }
   };
@@ -584,6 +870,9 @@ export const createPages = <
   const createRoot: CreateRoot = (root) => {
     if (configured) {
       throw new Error('createRoot no longer available');
+    }
+    if (!root.component) {
+      return;
     }
     if (rootItem) {
       throw new Error(`Duplicated root component`);
@@ -599,13 +888,55 @@ export const createPages = <
     if (configured) {
       throw new Error('createSlice no longer available');
     }
-    if (sliceIdMap.has(slice.id)) {
+    if (!slice.component) {
+      return;
+    }
+    const slicePathSpec = parsePathWithSlug(slice.id);
+    const { numSlugs } = countSlugsAndWildcards(slicePathSpec);
+    const sourceFile = slice.unstable_sourceFile;
+    const getEtag = slice.unstable_getEtag;
+    if (slice.render === 'static' && numSlugs > 0) {
+      if (!('staticPaths' in slice) || !slice.staticPaths) {
+        throw new Error(
+          `Static slice with slug requires staticPaths: ${slice.id}`,
+        );
+      }
+      forEachConcreteStaticPath(
+        slicePathSpec,
+        slice.staticPaths,
+        ({ concretePath, mapping }) => {
+          const concreteId = concretePath.replace(/^\//, '');
+          if (sliceEntryById.has(concreteId)) {
+            throw new Error(`Duplicated slice id: ${concreteId}`);
+          }
+          const WrappedComponent = (props: Record<string, unknown>) =>
+            createElement(slice.component as never, { ...props, ...mapping });
+          sliceEntryById.set(concreteId, {
+            component: WrappedComponent,
+            isStatic: true,
+            sourceFile,
+          });
+        },
+      );
+      return;
+    }
+    if (sliceEntryById.has(slice.id)) {
       throw new Error(`Duplicated slice id: ${slice.id}`);
     }
-    sliceIdMap.set(slice.id, {
+    sliceEntryById.set(slice.id, {
       component: slice.component,
       isStatic: slice.render === 'static',
+      sourceFile,
+      getEtag,
     });
+  };
+
+  const interceptors: HandlerInterceptor[] = [];
+  const createInterceptor: CreateInterceptor = (interceptor) => {
+    if (configured) {
+      throw new Error('createInterceptor no longer available');
+    }
+    interceptors.push(interceptor);
   };
 
   let ready: Promise<AllPages | void> | undefined;
@@ -617,6 +948,7 @@ export const createPages = <
         createRoot,
         createApi,
         createSlice,
+        createInterceptor,
       });
       await ready;
 
@@ -625,10 +957,10 @@ export const createPages = <
     await ready;
   };
 
-  const getLayouts = (spec: PathSpec): string[] => {
-    const pathSegments = spec.reduce<string[]>(
+  const getLayouts = (routePathSpec: PathSpec): string[] => {
+    const pathSegments = routePathSpec.reduce<string[]>(
       (acc, _segment, index) => {
-        acc.push(pathSpecAsString(spec.slice(0, index + 1)));
+        acc.push(pathSpecAsString(routePathSpec.slice(0, index + 1)));
         return acc;
       },
       ['/'],
@@ -636,228 +968,228 @@ export const createPages = <
 
     return pathSegments.filter(
       (segment) =>
-        dynamicLayoutPathMap.has(segment) || getStaticLayout(segment),
+        dynamicLayoutEntryByRoutePath.has(segment) || getStaticLayout(segment),
     );
   };
 
   const definedRouter = unstable_defineRouter({
     getConfigs: async () => {
       await configure();
+      type RendererOption = { routePath: string; query: string | undefined };
       type ElementSpec = {
         isStatic: boolean;
-        renderer: (options: {
-          pathname: string;
-          query: string | undefined;
-        }) => ReactNode;
+        renderer: (option: RendererOption) => ReactNode;
+        sourceFile?: string;
+        getEtagFromOption?: (
+          option: RendererOption,
+        ) => Promise<string | undefined>;
       };
-      const routeConfigs: {
-        type: 'route';
-        path: PathSpec;
-        isStatic: boolean;
-        pathPattern?: PathSpec;
-        rootElement: ElementSpec;
-        routeElement: ElementSpec;
-        elements: Record<string, ElementSpec>;
-        noSsr: boolean;
-        slices: string[];
-      }[] = [];
-      const rootIsStatic = !rootItem || rootItem.render === 'static';
-      for (const [path, { literalSpec, originalSpec }] of staticPathMap) {
-        const noSsr = noSsrSet.has(literalSpec);
-        const layoutPaths = getLayouts(originalSpec ?? literalSpec);
-        const pageComponent = staticComponentMap.get(
-          joinPath(path, 'page').slice(1),
-        )!;
-        const getPropsMapping = createPathPropsMapper(path);
-
-        const elements: Record<string, ElementSpec> = {};
-
-        // Add layout elements
-        for (const lPath of layoutPaths) {
-          const layout = getDynamicLayout(lPath) ?? getStaticLayout(lPath);
-          if (!layout || Array.isArray(layout)) {
-            throw new Error('Invalid layout ' + lPath);
+      type LayoutMatch = { layoutPath: string; layoutIdPath: string };
+      const collectLayoutMatches = (
+        spec: PathSpec,
+        routePath?: string,
+      ): LayoutMatch[] =>
+        getLayouts(spec).map((layoutPath) => ({
+          layoutPath,
+          layoutIdPath: routePath
+            ? getLayoutIdPath(layoutPath, routePath)
+            : layoutPath,
+        }));
+      // Memoize so component and getEtag get the same props reference.
+      const buildElementSpec = <Props,>(
+        component: FunctionComponent<Props>,
+        buildProps: (option: RendererOption) => Props,
+        isStatic: boolean,
+        sourceFile: string | undefined,
+        getEtag: GetEtag<Props> | undefined,
+      ): ElementSpec => {
+        const propsCache = new WeakMap<RendererOption, Props>();
+        const toProps = (option: RendererOption): Props => {
+          if (!propsCache.has(option)) {
+            propsCache.set(option, buildProps(option));
           }
-          elements[`layout:${lPath}`] = {
-            isStatic: !dynamicLayoutPathMap.has(lPath),
-            renderer: () => createElement(layout, null, <Children />),
-          };
-        }
-
-        // Add page element
-        elements[`page:${path}`] = {
-          isStatic: true,
+          return propsCache.get(option)!;
+        };
+        return {
+          isStatic,
           renderer: (option) =>
             createElement(
-              pageComponent,
-              {
-                ...getPropsMapping(option.pathname),
-                ...(option.query ? { query: option.query } : {}),
-                path: option.pathname,
-              },
+              component as FunctionComponent<any>,
+              toProps(option),
               <Children />,
             ),
+          ...(sourceFile ? { sourceFile } : {}),
+          ...(getEtag
+            ? { getEtagFromOption: (option) => getEtag(toProps(option)) }
+            : {}),
         };
-
-        routeConfigs.push({
-          type: 'route',
-          path: literalSpec.filter((part) => !part.name?.startsWith('(')),
-          isStatic:
-            rootIsStatic &&
-            isAllElementsStatic(elements) &&
-            isAllSlicesStatic(path),
-          ...(originalSpec && { pathPattern: originalSpec }),
-          rootElement: { isStatic: rootIsStatic, renderer: renderRoot },
-          routeElement: {
-            isStatic: true,
-            renderer: buildRouteElement(layoutPaths, path, pageComponent),
-          },
-          elements,
-          noSsr,
-          slices: slicePathMap.get(path) || [],
-        });
-      }
-      for (const [path, [pathSpec, components]] of dynamicPagePathMap) {
-        const noSsr = noSsrSet.has(pathSpec);
-        const layoutPaths = getLayouts(pathSpec);
-        const getPropsMapping = createPathPropsMapper(path);
-
-        const elements: Record<string, ElementSpec> = {};
-
-        // Add layout elements
-        for (const lPath of layoutPaths) {
-          const layout = getDynamicLayout(lPath) ?? getStaticLayout(lPath);
-          if (!layout || Array.isArray(layout)) {
-            throw new Error('Invalid layout ' + lPath);
-          }
-          elements[`layout:${lPath}`] = {
-            isStatic: !dynamicLayoutPathMap.has(lPath),
-            renderer: () => createElement(layout, null, <Children />),
-          };
+      };
+      const buildLayoutElement = (layoutPath: string): ElementSpec => {
+        const dynamicEntry = dynamicLayoutEntryByRoutePath.get(layoutPath);
+        const staticEntry = dynamicEntry
+          ? undefined
+          : staticComponentById.get(getStaticComponentId(layoutPath, 'layout'));
+        const layout = dynamicEntry?.component ?? staticEntry?.component;
+        if (!layout) {
+          throw new Error('Invalid layout ' + layoutPath);
         }
-
-        // Add page elements
-        if (Array.isArray(components)) {
-          for (let i = 0; i < components.length; i++) {
-            const comp = components[i];
-            if (comp) {
-              elements[`page:${path}:${i}`] = {
-                isStatic: comp.render === 'static',
-                renderer: (option) =>
-                  createElement(comp.component, {
-                    ...getPropsMapping(option.pathname),
-                    ...(option.query ? { query: option.query } : {}),
-                    path: option.pathname,
-                  }),
-              };
-            }
-          }
-        } else {
-          elements[`page:${path}`] = {
-            isStatic: false,
-            renderer: (option) =>
-              createElement(
-                components,
-                {
-                  ...getPropsMapping(option.pathname),
-                  ...(option.query ? { query: option.query } : {}),
-                  path: option.pathname,
-                },
-                <Children />,
+        const sourceFile = dynamicEntry?.sourceFile ?? staticEntry?.sourceFile;
+        const getLayoutPropsMapping = createLayoutPropsMapper(layoutPath);
+        return buildElementSpec(
+          layout,
+          (option) => getLayoutPropsMapping(option.routePath),
+          !dynamicEntry,
+          sourceFile,
+          dynamicEntry?.getEtag,
+        );
+      };
+      const buildLayoutElements = (
+        matches: LayoutMatch[],
+      ): Record<string, ElementSpec> =>
+        Object.fromEntries(
+          matches.map(({ layoutPath, layoutIdPath }) => [
+            getLayoutSlotId(layoutIdPath),
+            buildLayoutElement(layoutPath),
+          ]),
+        );
+      const buildPageElement = <Props,>(
+        component: FunctionComponent<Props>,
+        getPropsMapping: (routePath: string) => Record<string, unknown> | null,
+        isStatic: boolean,
+        sourceFile?: string,
+        getEtag?: GetEtag<Props>,
+        searchCodec?: Unstable_SearchCodec<any>,
+      ): ElementSpec =>
+        buildElementSpec(
+          component,
+          (option) =>
+            ({
+              ...getPropsMapping(option.routePath),
+              ...(option.query ? { query: option.query } : {}),
+              ...(searchCodec
+                ? {
+                    search: parseSearchOrThrow(searchCodec, option.query ?? ''),
+                  }
+                : {}),
+              path: option.routePath,
+            }) as unknown as Props,
+          isStatic,
+          sourceFile,
+          getEtag,
+        );
+      const rootIsStatic = !rootItem || rootItem.render === 'static';
+      const rootSourceFile = rootItem?.unstable_sourceFile;
+      const rootGetEtag = rootItem?.unstable_getEtag;
+      const buildRootElement = (): ElementSpec => ({
+        isStatic: rootIsStatic,
+        renderer: renderRoot,
+        ...(rootSourceFile ? { sourceFile: rootSourceFile } : {}),
+        ...(rootGetEtag ? { getEtagFromOption: () => rootGetEtag() } : {}),
+      });
+      const buildRouteConfigBase = (
+        routePath: string,
+        pathSpec: PathSpec,
+        layouts: LayoutMatch[],
+        elements: Record<string, ElementSpec>,
+        noSsr: boolean,
+      ) => ({
+        type: 'route' as const,
+        path: pathSpec.filter((part) => !part.name?.startsWith('(')),
+        isStatic:
+          rootIsStatic &&
+          isAllElementsStatic(elements) &&
+          isAllSlicesStatic(routePath),
+        rootElement: buildRootElement(),
+        routeElement: {
+          isStatic: true,
+          renderer: buildRouteElement(layouts, routePath),
+        },
+        elements,
+        noSsr,
+        slices: sliceIdsByRoutePath.get(routePath)!,
+      });
+      const buildStaticRouteConfigs = () =>
+        Array.from(
+          staticPageEntryByRoutePath,
+          ([routePath, { concretePathSpec, pathPatternSpec, noSsr }]) => {
+            const groupedRoutePath =
+              groupedRoutePathByRoutePath.get(routePath) ?? routePath;
+            const layouts = collectLayoutMatches(
+              pathPatternSpec ?? concretePathSpec,
+              groupedRoutePath,
+            );
+            const pageEntry = staticComponentById.get(
+              getStaticComponentId(routePath, 'page'),
+            )!;
+            const getPropsMapping = createPathPropsMapper(routePath);
+            const elements: Record<string, ElementSpec> =
+              buildLayoutElements(layouts);
+            elements[getPageSlotId(routePath)] = buildPageElement(
+              pageEntry.component,
+              getPropsMapping,
+              true,
+              pageEntry.sourceFile,
+            );
+            return {
+              ...buildRouteConfigBase(
+                routePath,
+                concretePathSpec,
+                layouts,
+                elements,
+                noSsr,
               ),
-          };
-        }
-
-        routeConfigs.push({
-          type: 'route',
-          isStatic:
-            rootIsStatic &&
-            isAllElementsStatic(elements) &&
-            isAllSlicesStatic(path),
-          path: pathSpec.filter((part) => !part.name?.startsWith('(')),
-          rootElement: { isStatic: rootIsStatic, renderer: renderRoot },
-          routeElement: {
-            isStatic: true,
-            renderer: buildRouteElement(layoutPaths, path, components),
+              ...(pathPatternSpec && { pathPattern: pathPatternSpec }),
+            };
           },
-          elements,
+        );
+      const buildDynamicLikeRouteConfig = (
+        routePath: string,
+        {
+          routePathSpec,
+          component,
           noSsr,
-          slices: slicePathMap.get(path) || [],
-        });
-      }
-      for (const [path, [pathSpec, components]] of wildcardPagePathMap) {
-        const noSsr = noSsrSet.has(pathSpec);
-        const layoutPaths = getLayouts(pathSpec);
-        const getPropsMapping = createPathPropsMapper(path);
-
-        const elements: Record<string, ElementSpec> = {};
-
-        // Add layout elements
-        for (const lPath of layoutPaths) {
-          const layout = getDynamicLayout(lPath) ?? getStaticLayout(lPath);
-          if (!layout || Array.isArray(layout)) {
-            throw new Error('Invalid layout ' + lPath);
-          }
-          elements[`layout:${lPath}`] = {
-            isStatic: !dynamicLayoutPathMap.has(lPath),
-            renderer: () => createElement(layout, null, <Children />),
-          };
-        }
-
-        // Add page elements
-        if (Array.isArray(components)) {
-          for (let i = 0; i < components.length; i++) {
-            const comp = components[i];
-            if (comp) {
-              elements[`page:${path}:${i}`] = {
-                isStatic: comp.render === 'static',
-                renderer: (option) =>
-                  createElement(comp.component, {
-                    ...getPropsMapping(option.pathname),
-                    ...(option.query ? { query: option.query } : {}),
-                    path: option.pathname,
-                  }),
-              };
-            }
-          }
-        } else {
-          elements[`page:${path}`] = {
-            isStatic: false,
-            renderer: (option) =>
-              createElement(
-                components,
-                {
-                  ...getPropsMapping(option.pathname),
-                  ...(option.query ? { query: option.query } : {}),
-                  path: option.pathname,
-                },
-                <Children />,
-              ),
-          };
-        }
-
-        routeConfigs.push({
-          type: 'route',
-          isStatic:
-            rootIsStatic &&
-            isAllElementsStatic(elements) &&
-            isAllSlicesStatic(path),
-          path: pathSpec.filter((part) => !part.name?.startsWith('(')),
-          rootElement: { isStatic: rootIsStatic, renderer: renderRoot },
-          routeElement: {
-            isStatic: true,
-            renderer: buildRouteElement(layoutPaths, path, components),
-          },
-          elements,
-          noSsr,
-          slices: slicePathMap.get(path) || [],
-        });
-      }
-      const apiConfigs = Array.from(apiPathMap.values()).map(
-        ({ pathSpec, render, handlers }) => {
-          return {
+          sourceFile,
+          getEtag,
+          searchCodec,
+        }: DynamicPageEntry,
+      ) => {
+        const layouts = collectLayoutMatches(routePathSpec);
+        const getPropsMapping = createPathPropsMapper(routePath);
+        const elements: Record<string, ElementSpec> =
+          buildLayoutElements(layouts);
+        elements[getPageSlotId(routePath)] = buildPageElement(
+          component,
+          getPropsMapping,
+          false,
+          sourceFile,
+          getEtag,
+          searchCodec,
+        );
+        return {
+          ...buildRouteConfigBase(
+            routePath,
+            routePathSpec,
+            layouts,
+            elements,
+            noSsr,
+          ),
+          ...(searchCodec ? { searchCodec } : {}),
+        };
+      };
+      const buildDynamicRouteConfigs = () =>
+        Array.from(dynamicPageEntryByRoutePath, ([routePath, entry]) =>
+          buildDynamicLikeRouteConfig(routePath, entry),
+        );
+      const buildWildcardRouteConfigs = () =>
+        Array.from(wildcardPageEntryByRoutePath, ([routePath, entry]) =>
+          buildDynamicLikeRouteConfig(routePath, entry),
+        );
+      const buildApiConfigs = () =>
+        Array.from(
+          apiEntryByRoutePath.values(),
+          ({ routePathSpec, render, handlers, staticParams, sourceFile }) => ({
             type: 'api' as const,
-            path: pathSpec,
+            path: routePathSpec,
             isStatic: render === 'static',
             handler: async (
               req: Request,
@@ -871,30 +1203,52 @@ export const createPages = <
                   'API method not found: ' + method + 'for path: ' + path,
                 );
               }
-              return handler(req, apiContext);
+              return handler(
+                req,
+                staticParams ? { params: staticParams } : apiContext,
+              );
             },
-          };
-        },
-      );
+            ...(sourceFile ? { sourceFile } : {}),
+          }),
+        );
+      const buildSliceConfigs = () =>
+        Array.from(
+          sliceEntryById,
+          ([id, { isStatic, sourceFile, getEtag }]) => {
+            const slicePathSpec = parsePathWithSlug(id);
+            const hasSlug = slicePathSpec.some((s) => s.type !== 'literal');
+            return {
+              type: 'slice' as const,
+              id,
+              ...(hasSlug ? { pathSpec: slicePathSpec } : {}),
+              isStatic,
+              renderer: async (params?: Record<string, string | string[]>) => {
+                const slice = sliceEntryById.get(id);
+                if (!slice) {
+                  throw new Error('Slice not found: ' + id);
+                }
+                return createElement(slice.component, params, <Children />);
+              },
+              ...(sourceFile ? { sourceFile } : {}),
+              ...(getEtag ? { getEtagFromParams: getEtag } : {}),
+            };
+          },
+        );
 
-      const sliceConfigs = Array.from(sliceIdMap).map(([id, { isStatic }]) => ({
-        type: 'slice' as const,
-        id,
-        isStatic,
-        renderer: async () => {
-          const slice = sliceIdMap.get(id);
-          if (!slice) {
-            throw new Error('Slice not found: ' + id);
-          }
-          return <slice.component />;
-        },
-      }));
-
-      const pathConfigs = [...routeConfigs, ...apiConfigs]
+      const routeConfigs = [
+        ...buildStaticRouteConfigs(),
+        ...buildDynamicRouteConfigs(),
+        ...buildWildcardRouteConfigs(),
+      ];
+      const pathConfigs = [...routeConfigs, ...buildApiConfigs()]
         // Sort routes by priority: "standard routes" -> api routes -> api wildcard routes -> standard wildcard routes
         .sort((configA, configB) => routePriorityComparator(configA, configB));
-      return [...pathConfigs, ...sliceConfigs];
+      return [...pathConfigs, ...buildSliceConfigs()];
     },
+    ...(options?.unstable_skipBuild && {
+      unstable_skipBuild: options.unstable_skipBuild,
+    }),
+    unstable_interceptors: interceptors,
   });
 
   return definedRouter as typeof definedRouter & {
@@ -906,44 +1260,37 @@ export const createPages = <
   };
 };
 
-const getSlugsAndWildcards = (pathSpec: PathSpec) => {
-  let numSlugs = 0;
-  let numWildcards = 0;
-  for (const slug of pathSpec) {
-    if (slug.type !== 'literal') {
-      numSlugs++;
-    }
-    if (slug.type === 'wildcard') {
-      numWildcards++;
-    }
-  }
-  return { numSlugs, numWildcards };
-};
-
-function expandStaticPathSpec(pathSpec: PathSpec, staticPath: string[]) {
+function expandStaticRoutePath(
+  routePathSpec: PathSpec,
+  staticSegments: readonly string[],
+) {
   const mapping: Record<string, string | string[]> = {};
   let slugIndex = 0;
   const pathItems: string[] = [];
-  pathSpec.forEach(({ type, name }) => {
-    switch (type) {
+  routePathSpec.forEach((spec) => {
+    switch (spec.type) {
       case 'literal':
-        pathItems.push(name!);
+        pathItems.push(spec.name!);
         break;
       case 'wildcard':
-        mapping[name!] = staticPath.slice(slugIndex);
-        staticPath.slice(slugIndex++).forEach((slug) => {
+        mapping[spec.name!] = staticSegments.slice(slugIndex);
+        staticSegments.slice(slugIndex++).forEach((slug) => {
           pathItems.push(slug);
         });
         break;
-      case 'group':
-        pathItems.push(staticPath[slugIndex++]!);
-        mapping[name!] = pathItems[pathItems.length - 1]!;
+      case 'group': {
+        const slug = staticSegments[slugIndex++]!;
+        const prefix = spec.prefix ?? '';
+        const suffix = spec.suffix ?? '';
+        pathItems.push(`${prefix}${slug}${suffix}`);
+        mapping[spec.name!] = slug;
         break;
+      }
     }
   });
-  const definedPath = '/' + pathItems.join('/');
+  const concretePath = '/' + pathItems.join('/');
   return {
-    definedPath,
+    concretePath,
     pathItems,
     mapping,
   };

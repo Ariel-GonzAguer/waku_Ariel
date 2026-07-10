@@ -1,6 +1,11 @@
 import { expect } from '@playwright/test';
 import type { ConsoleMessage, Page } from '@playwright/test';
-import { prepareNormalSetup, test, waitForHydration } from './utils.js';
+import {
+  prepareNormalSetup,
+  test,
+  waitForHydration,
+  waitForSelectorText,
+} from './utils.js';
 
 const startApp = prepareNormalSetup('router-client');
 const allowedConsoleErrorPatterns: RegExp[] = [
@@ -12,18 +17,6 @@ const allowedConsoleErrorPatterns: RegExp[] = [
 ];
 const isAllowedConsoleError = (text: string) =>
   allowedConsoleErrorPatterns.some((pattern) => pattern.test(text));
-const expectedErrorFlowConsolePatterns: RegExp[] = [
-  /The above error occurred in the <TriggerNotFoundPage> component\./,
-  /The above error occurred in the <TriggerRedirectPage> component\./,
-  /The above error occurred in the <ThrowError> component\./,
-  /React will try to recreate this component tree from scratch using the error boundary you provided, CustomErrorHandler\./,
-  /^Error$/,
-];
-const dropExpectedErrorFlowConsoleErrors = (errors: string[]): string[] =>
-  errors.filter(
-    (text) =>
-      !expectedErrorFlowConsolePatterns.some((pattern) => pattern.test(text)),
-  );
 
 const installScrollToRecorder = async (page: Page) => {
   await page.evaluate(() => {
@@ -80,10 +73,6 @@ test.describe('router-client', () => {
     page.on('console', consoleHandler);
   });
 
-  test.afterAll(async () => {
-    await stopApp();
-  });
-
   test.afterEach(async ({ page }) => {
     if (consoleHandler) {
       page.off('console', consoleHandler);
@@ -92,6 +81,10 @@ test.describe('router-client', () => {
       (text) => !isAllowedConsoleError(text),
     );
     expect(unexpectedErrors).toEqual([]);
+  });
+
+  test.afterAll(async () => {
+    await stopApp();
   });
 
   test('popstate interceptor can block navigation', async ({ page }) => {
@@ -118,18 +111,26 @@ test.describe('router-client', () => {
     await page.goto(`http://localhost:${port}/start`);
     await waitForHydration(page);
 
+    await expect(page.getByRole('heading', { name: 'Start' })).toBeVisible();
+    await expect(page.getByTestId('route-path')).toHaveText('/start');
+    await expect(page.getByTestId('route-query')).toHaveText('');
+
     await page.evaluate(() => {
       window.history.pushState({}, '', '/ignored?__interceptor=rewrite');
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
 
-    await expect(
-      page.getByRole('heading', { name: 'Intercepted' }),
-    ).toBeVisible();
-    await expect(page.getByTestId('route-path')).toHaveText('/intercepted');
-    await expect(page.getByTestId('route-query')).toHaveText(
+    await waitForSelectorText(
+      page,
+      '[data-testid="route-path"]',
+      '/intercepted',
+    );
+    await waitForSelectorText(
+      page,
+      '[data-testid="route-query"]',
       'from=interceptor',
     );
+    await waitForSelectorText(page, 'h1', 'Intercepted');
   });
 
   test('hash-only link navigation scrolls to anchor target', async ({
@@ -144,6 +145,105 @@ test.describe('router-client', () => {
     await expect(page.getByTestId('route-path')).toHaveText('/start');
     await expect(page.getByTestId('route-query')).toHaveText('');
     await expect(page.getByTestId('route-hash')).toHaveText('#scroll-target');
+    await expect(page).toHaveURL(/\/start#scroll-target$/);
+    const scrollToCalls = await getScrollToCalls(page);
+    const lastScrollToCall = scrollToCalls.at(-1);
+    expect(lastScrollToCall).toBeDefined();
+    expect(lastScrollToCall?.left).toBe(0);
+    expect(lastScrollToCall?.top).toBeGreaterThan(100);
+  });
+
+  const getDocumentOffsetTop = async (page: Page, testId: string) =>
+    page
+      .getByTestId(testId)
+      .evaluate(
+        (element) => element.getBoundingClientRect().top + window.scrollY,
+      );
+
+  test('non-ASCII hash link navigation scrolls to anchor target', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/start`);
+    await waitForHydration(page);
+    await installScrollToRecorder(page);
+
+    // Uses a `<Link>` (not router.push) to a non-ASCII fragment. `URL.hash`
+    // percent-encodes it, so the scroll lookup must decode before matching the
+    // element id (issue #2123).
+    await page.getByTestId('go-hash-japanese').click();
+
+    await expect(page.getByTestId('route-path')).toHaveText('/start');
+    await expect(page.getByTestId('route-query')).toHaveText('');
+    await expect(page).toHaveURL(
+      /\/start#%E6%97%A5%E6%9C%AC%E8%AA%9E%E8%A6%8B%E5%87%BA%E3%81%97$/,
+    );
+    const scrollToCalls = await getScrollToCalls(page);
+    const lastScrollToCall = scrollToCalls.at(-1);
+    expect(lastScrollToCall).toBeDefined();
+    expect(lastScrollToCall?.left).toBe(0);
+    // The scroll must target the Japanese anchor specifically, not just
+    // somewhere down the page.
+    const japaneseTargetTop = await getDocumentOffsetTop(
+      page,
+      'japanese-target',
+    );
+    expect(lastScrollToCall?.top).toBeGreaterThan(100);
+    expect(
+      Math.abs((lastScrollToCall?.top ?? 0) - japaneseTargetTop),
+    ).toBeLessThanOrEqual(1);
+  });
+
+  test('hash-only non-ASCII link navigation scrolls to anchor target', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/start`);
+    await waitForHydration(page);
+    await installScrollToRecorder(page);
+
+    // Matches the exact surface reported in issue #2123: a hash-only
+    // `<Link to="#日本語見出し">` without a path.
+    await page.getByTestId('go-hash-only-japanese').click();
+
+    await expect(page.getByTestId('route-path')).toHaveText('/start');
+    await expect(page.getByTestId('route-query')).toHaveText('');
+    await expect(page).toHaveURL(
+      /\/start#%E6%97%A5%E6%9C%AC%E8%AA%9E%E8%A6%8B%E5%87%BA%E3%81%97$/,
+    );
+    const scrollToCalls = await getScrollToCalls(page);
+    const lastScrollToCall = scrollToCalls.at(-1);
+    expect(lastScrollToCall).toBeDefined();
+    expect(lastScrollToCall?.left).toBe(0);
+    const japaneseTargetTop = await getDocumentOffsetTop(
+      page,
+      'japanese-target',
+    );
+    expect(lastScrollToCall?.top).toBeGreaterThan(100);
+    expect(
+      Math.abs((lastScrollToCall?.top ?? 0) - japaneseTargetTop),
+    ).toBeLessThanOrEqual(1);
+  });
+
+  test('hash link re-scrolls to the same anchor on a repeated click', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/start`);
+    await waitForHydration(page);
+    await installScrollToRecorder(page);
+
+    // First click scrolls to the target (issue #2124 is about the second one).
+    await page.getByTestId('go-hash-target').click();
+    await expect(page).toHaveURL(/\/start#scroll-target$/);
+    expect((await getScrollToCalls(page)).at(-1)?.top).toBeGreaterThan(100);
+
+    // Scroll away and clear the recorder, then click the same link again. A
+    // native anchor re-scrolls every time; `<Link>` must too.
+    await page.evaluate(() => {
+      window.scrollTo({ left: 0, top: 0 });
+    });
+    await resetScrollToCalls(page);
+
+    await page.getByTestId('go-hash-target').click();
+
     await expect(page).toHaveURL(/\/start#scroll-target$/);
     const scrollToCalls = await getScrollToCalls(page);
     const lastScrollToCall = scrollToCalls.at(-1);
@@ -191,6 +291,26 @@ test.describe('router-client', () => {
     await expect(page).toHaveURL(/\/start\?from=query-only$/);
     const scrollToCalls = await getScrollToCalls(page);
     expect(scrollToCalls).toHaveLength(0);
+  });
+
+  test('same-route trailing-slash navigation preserves scroll and keeps canonical route path', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/start`);
+    await waitForHydration(page);
+
+    await page.evaluate(() => {
+      window.scrollTo({ left: 0, top: 600 });
+    });
+    await installScrollToRecorder(page);
+
+    await page.getByTestId('router-push-trailing-slash').click();
+
+    await expect(page.getByTestId('route-path')).toHaveText('/start');
+    await expect(page.getByTestId('route-query')).toHaveText('');
+    await expect(page.getByTestId('route-hash')).toHaveText('');
+    await expect(page).toHaveURL(/\/start\/$/);
+    expect(await getScrollToCalls(page)).toHaveLength(0);
   });
 
   test('path-change link navigation resets scroll position to top by default', async ({
@@ -319,7 +439,7 @@ test.describe('router-client', () => {
     expect(lastScrollToCall?.top).toBeGreaterThan(100);
   });
 
-  test('route fetch includes X-Waku-Router-Skip header', async ({ page }) => {
+  test('route fetch sends the cached etags header', async ({ page }) => {
     await page.goto(`http://localhost:${port}/start`);
     await waitForHydration(page);
 
@@ -330,18 +450,36 @@ test.describe('router-client', () => {
     await page.getByTestId('go-next').click();
     const request = await nextRscRequestPromise;
 
-    const skipHeader = request.headers()['x-waku-router-skip'];
-    expect(skipHeader).toBeTruthy();
-    const skippedIds = JSON.parse(skipHeader as string) as unknown;
-    expect(Array.isArray(skippedIds)).toBe(true);
-    expect((skippedIds as unknown[]).length).toBeGreaterThan(0);
+    const etagsHeader = request.headers()['x-waku-etags'];
+    expect(etagsHeader).toBeTruthy();
+    const etags = JSON.parse(etagsHeader as string) as Record<string, unknown>;
+    expect(Array.isArray(etags)).toBe(false);
+    expect(Object.keys(etags).length).toBeGreaterThan(0);
 
     await expect(page.getByRole('heading', { name: 'Next' })).toBeVisible();
     await expect(page.getByTestId('route-path')).toHaveText('/next');
     await expect(page.getByTestId('route-query')).toHaveText('x=1');
   });
 
-  test('skip header omits static layout payload on soft navigation', async ({
+  test('Link unstable_startTransition wraps navigation', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/start`);
+    await waitForHydration(page);
+    await page.getByTestId('transition-link').click();
+    await expect(
+      page.getByRole('heading', { name: 'View Target' }),
+    ).toBeVisible();
+    await expect(page.getByTestId('route-query')).toHaveText('from=transition');
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            (window as unknown as Record<string, unknown>).__transitionStarted,
+        ),
+      )
+      .toBe(true);
+  });
+
+  test('soft navigation omits the unchanged static layout payload', async ({
     page,
   }) => {
     await page.goto(`http://localhost:${port}/skip/a`);
@@ -364,12 +502,12 @@ test.describe('router-client', () => {
 
     const response = await rscResponsePromise;
     const request = response.request();
-    const skipHeader = request.headers()['x-waku-router-skip'];
+    const etagsHeader = request.headers()['x-waku-etags'];
 
-    expect(skipHeader).toBeTruthy();
-    const skipIds = JSON.parse(skipHeader as string) as unknown;
-    expect(Array.isArray(skipIds)).toBe(true);
-    expect(skipIds).toContain('root');
+    expect(etagsHeader).toBeTruthy();
+    const etags = JSON.parse(etagsHeader as string) as Record<string, unknown>;
+    expect(Array.isArray(etags)).toBe(false);
+    expect('root' in etags).toBe(true);
 
     const payload = await response.text();
     expect(payload).toContain('SKIP_B_PAGE_MARKER');
@@ -410,7 +548,40 @@ test.describe('router-client', () => {
     await expect(
       page.getByRole('heading', { name: 'View Target' }),
     ).toBeVisible();
-    expect(prefetchedViewRequests.length).toBe(afterPrefetchCount);
+    expect(prefetchedViewRequests).toHaveLength(afterPrefetchCount);
+  });
+
+  // The prefetch also warms the route's client chunk: decoding the prefetched
+  // RSC pulls /view-target's client component, so clicking loads no new JS.
+  // Regression test for https://github.com/wakujs/waku/issues/2099.
+  test('unstable_prefetchOnView warms the route client chunk', async ({
+    page,
+    mode,
+  }) => {
+    test.skip(mode === 'DEV', 'production chunking');
+    const jsUrls: string[] = [];
+    page.on('request', (request) => {
+      const url = request.url();
+      if (request.method() === 'GET' && url.endsWith('.js')) {
+        jsUrls.push(url);
+      }
+    });
+
+    await page.goto(`http://localhost:${port}/start`);
+    await waitForHydration(page);
+    // /view-target's chunk is not used on /start, so it is not loaded yet.
+    const initialJs = new Set(jsUrls);
+
+    await page.getByTestId('prefetch-on-view-link').scrollIntoViewIfNeeded();
+    // The prefetch fetches and decodes the route, pulling its client chunk.
+    await expect.poll(() => jsUrls.some((u) => !initialJs.has(u))).toBe(true);
+
+    const beforeClick = new Set(jsUrls);
+    await page.getByTestId('prefetch-on-view-link').click();
+    await expect(page.getByTestId('view-target-marker')).toBeVisible();
+
+    const newJsOnClick = jsUrls.filter((u) => !beforeClick.has(u));
+    expect(newJsOnClick).toEqual([]);
   });
 
   test('unstable_prefetchOnEnter triggers prefetch on hover', async ({
@@ -436,7 +607,7 @@ test.describe('router-client', () => {
     await expect(page.getByRole('heading', { name: 'Start' })).toBeVisible();
   });
 
-  test('unstable_pending and unstable_notPending reflect async transition state', async ({
+  test('useNavigationStatus pending reflects async transition state', async ({
     page,
   }) => {
     await page.route('**/RSC/R/next.txt**', async (route) => {
@@ -454,6 +625,46 @@ test.describe('router-client', () => {
     await expect(page.getByTestId('pending-indicator')).toHaveCount(0);
   });
 
+  test('pending stays until a client-only async resolves, not just data loading', async ({
+    page,
+  }) => {
+    // The target route's RSC loads normally, but it renders a client component
+    // that suspends with no data fetch. Pending must persist until that
+    // client-only async resolves, proving it tracks the transition.
+    await page.goto(`http://localhost:${port}/start`);
+    await waitForHydration(page);
+
+    const rscResponse = page.waitForResponse('**/RSC/R/pending-client.txt**');
+    await page.getByTestId('pending-client-link').click();
+
+    // Once the RSC has arrived the router's data loading is done, yet the
+    // pending indicator must STILL be visible because the client component is
+    // suspended. This is the load-bearing assertion: a data-loading-only
+    // implementation would have cleared pending by now.
+    await rscResponse;
+    await expect(page.getByTestId('pending-client-indicator')).toBeVisible();
+    await expect(page.getByTestId('client-suspense-content')).toHaveCount(0);
+
+    // The destination is held by the transition: the previous page stays
+    // mounted and visible while the suspending route does not commit (no
+    // Suspense fallback flash). This only holds because changeRoute re-wraps the
+    // post-fetch commit in startTransition (React does not treat state updates
+    // after an `await` inside startTransition as part of the transition).
+    await expect(page.getByRole('heading', { name: 'Start' })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Pending Client' }),
+    ).toHaveCount(0);
+
+    // Release the client-only async from the still-mounted start page; the
+    // transition settles, the destination commits, and pending clears.
+    await page.getByTestId('resolve-client-suspense').click();
+    await expect(page.getByTestId('client-suspense-content')).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Pending Client' }),
+    ).toBeVisible();
+    await expect(page.getByTestId('pending-client-indicator')).toHaveCount(0);
+  });
+
   test('client notFound navigation uses /404 page content when present', async ({
     page,
   }) => {
@@ -468,7 +679,6 @@ test.describe('router-client', () => {
     await expect(page.getByTestId('route-path')).toHaveText('/404');
     await expect(page.getByTestId('route-query')).toHaveText('');
     await expect(page).toHaveURL(/\/trigger-not-found$/);
-    consoleErrors = dropExpectedErrorFlowConsoleErrors(consoleErrors);
   });
 
   test('client redirect navigation resolves to target and replaces history entry', async ({
@@ -487,7 +697,6 @@ test.describe('router-client', () => {
     await page.goBack();
     await expect(page.getByRole('heading', { name: 'Start' })).toBeVisible();
     await expect(page).toHaveURL(/\/start$/);
-    consoleErrors = dropExpectedErrorFlowConsoleErrors(consoleErrors);
   });
 
   test('client navigation to missing route with /404 page renders /404 content', async ({
@@ -503,6 +712,5 @@ test.describe('router-client', () => {
     ).toBeVisible();
     await expect(page.getByTestId('route-path')).toHaveText('/404');
     await expect(page).toHaveURL(/\/missing$/);
-    consoleErrors = dropExpectedErrorFlowConsoleErrors(consoleErrors);
   });
 });

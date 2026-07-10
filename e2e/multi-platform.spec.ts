@@ -2,8 +2,12 @@ import { exec } from 'node:child_process';
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   readFileSync,
+  readdirSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -32,35 +36,50 @@ const waku = fileURLToPath(
   new URL('../packages/waku/dist/cli.js', import.meta.url),
 );
 
+const STATIC_NODE_MODULE_IMPORT_RE =
+  /(?:^|[;\n])\s*import(?:\s+[\w*\s{},]+?\s+from)?\s*['"]node:module['"]/m;
+
 type BuildPlatformTarget = {
   adapter: string;
   clearDirOrFile: string[];
-  checkJsonFile?: (dir: string) => boolean;
+  assertBuildOutput?: (dir: string) => void;
 };
 
-const hasDistServerWranglerMainIndexJs = (dir: string) => {
-  const file = join(dir, 'dist', 'server', 'wrangler.json');
-  if (!existsSync(file)) {
-    return false;
+const directoryContainsPattern = (dir: string, pattern: RegExp): boolean => {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const file = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (directoryContainsPattern(file, pattern)) {
+        return true;
+      }
+    } else if (entry.isFile() && pattern.test(readFileSync(file, 'utf-8'))) {
+      return true;
+    }
   }
+  return false;
+};
+
+const assertCloudflareBuildOutput = (dir: string) => {
+  const file = join(dir, 'dist', 'server', 'wrangler.json');
+  expect(existsSync(file)).toBe(true);
   const json = JSON.parse(readFileSync(file, 'utf-8')) as {
     main?: string;
     assets?: { directory?: string };
   };
-  if (json.main !== 'index.js') {
-    return false;
-  }
-  if (!json.assets?.directory) {
-    return false;
-  }
+  expect(json.main).toBe('index.js');
+  expect(json.assets?.directory).toBeTruthy();
   const deployConfig = join(dir, '.wrangler', 'deploy', 'config.json');
-  if (!existsSync(deployConfig)) {
-    return false;
-  }
+  expect(existsSync(deployConfig)).toBe(true);
   const deployJson = JSON.parse(readFileSync(deployConfig, 'utf-8')) as {
     configPath?: string;
   };
-  return deployJson.configPath === '../../dist/server/wrangler.json';
+  expect(deployJson.configPath).toBe('../../dist/server/wrangler.json');
+  expect(
+    directoryContainsPattern(
+      join(dir, 'dist', 'server'),
+      STATIC_NODE_MODULE_IMPORT_RE,
+    ),
+  ).toBe(false);
 };
 
 const buildPlatformTarget: BuildPlatformTarget[] = [
@@ -75,7 +94,7 @@ const buildPlatformTarget: BuildPlatformTarget[] = [
   {
     adapter: 'cloudflare',
     clearDirOrFile: ['dist', 'wrangler.jsonc', '.wrangler'],
-    checkJsonFile: hasDistServerWranglerMainIndexJs,
+    assertBuildOutput: assertCloudflareBuildOutput,
   },
   {
     adapter: 'deno',
@@ -86,6 +105,20 @@ const buildPlatformTarget: BuildPlatformTarget[] = [
     clearDirOrFile: ['dist'],
   },
 ];
+
+// Symlink each entry's realpath so the destination doesn't depend on pnpm's relative symlinks into the virtual store (https://github.com/pnpm/pnpm/issues/5717). Recurse into @scope dirs.
+const linkNodeModules = (srcDir: string, destDir: string) => {
+  mkdirSync(destDir);
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = join(srcDir, entry.name);
+    const destPath = join(destDir, entry.name);
+    if (entry.isDirectory() && entry.name.startsWith('@')) {
+      linkNodeModules(srcPath, destPath);
+    } else {
+      symlinkSync(realpathSync(srcPath), destPath, 'junction');
+    }
+  }
+};
 
 const ensureServerEntryWithAdapter = (file: string, adapter: string) => {
   const content = existsSync(file)
@@ -113,13 +146,18 @@ test.describe(`multi platform builds`, () => {
     for (const {
       adapter,
       clearDirOrFile,
-      checkJsonFile = () => true,
+      assertBuildOutput,
     } of buildPlatformTarget) {
       test(`build ${project} with ${adapter} should not throw error`, async () => {
         const temp = makeTempDir(project);
         const serverEntryFile = join(temp, 'src', 'waku.server.tsx');
         try {
-          cpSync(cwd, temp, { recursive: true });
+          const cwdNodeModules = join(cwd, 'node_modules');
+          cpSync(cwd, temp, {
+            recursive: true,
+            filter: (src) => !src.startsWith(cwdNodeModules),
+          });
+          linkNodeModules(cwdNodeModules, join(temp, 'node_modules'));
           ensureServerEntryWithAdapter(serverEntryFile, adapter);
           for (const name of clearDirOrFile) {
             rmSync(join(temp, name), { recursive: true, force: true });
@@ -130,9 +168,9 @@ test.describe(`multi platform builds`, () => {
               env: process.env,
             }),
           ).resolves.not.toThrow();
-          expect(checkJsonFile(temp)).toBe(true);
+          assertBuildOutput?.(temp);
         } finally {
-          rmSync(temp, { recursive: true, force: true });
+          rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
         }
       });
     }

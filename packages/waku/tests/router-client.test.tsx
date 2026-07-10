@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
 
-import { StrictMode, act } from 'react';
+import { StrictMode, act, use, useState } from 'react';
 import type { ReactElement } from 'react';
 import { preloadModule } from 'react-dom';
 import { createRoot } from 'react-dom/client';
+import { expectType } from 'ts-expect';
+import type { TypeEqual } from 'ts-expect';
 import {
   afterAll,
   afterEach,
@@ -15,6 +17,8 @@ import {
   vi,
 } from 'vitest';
 import { createCustomError } from '../src/lib/utils/custom-errors.js';
+import { ETAG_ID_PREFIX, IMMUTABLE_ETAG } from '../src/lib/utils/etags.js';
+import { fetchRscStore } from '../src/minimal/client-utils/fetch-store.js';
 import {
   Children,
   INTERNAL_ServerRoot,
@@ -29,41 +33,72 @@ import {
   Router,
   unstable_RouterContext as RouterContext,
   Slice,
+  Unstable_SearchCodecsProvider,
   unstable_encodeRoutePath,
   unstable_encodeSliceId,
-  unstable_getHttpStatusFromMeta,
   unstable_getRouteSlotId,
   unstable_getSliceSlotId,
   unstable_parseRoute,
+  useNavigationStatus_UNSTABLE as useNavigationStatus,
+  useParams_UNSTABLE as useParams,
   useRouter,
 } from '../src/router/client.js';
 import {
   HAS404_ID,
   IS_STATIC_ID,
   ROUTE_ID,
-  SKIP_HEADER,
-} from '../src/router/common.js';
+} from '../src/router/isomorphic-utils/route-path.js';
+import { PREFETCH_LIMIT } from '../src/router/prefetch-cache.js';
+
+const postsSearchCodec = {
+  id: 'posts-test',
+  parse: (query: string) => ({
+    tab: new URLSearchParams(query).get('tab') ?? '',
+  }),
+  serialize: (search: { tab: string }) =>
+    new URLSearchParams({ tab: search.tab }).toString(),
+} as const;
+
+declare module '../src/router/base-types.js' {
+  interface SearchCodecsConfig {
+    '/posts/[slug]': typeof postsSearchCodec;
+  }
+}
+
+(
+  globalThis as { __WAKU_ROUTER_SEARCH_CODECS__?: Record<string, string> }
+).__WAKU_ROUTER_SEARCH_CODECS__ = { '/posts/[slug]': 'posts-test' };
 
 type ElementsMap = Record<string, unknown>;
 type RouterApi = ReturnType<typeof useRouter>;
-type RouterFetchRscStore = NonNullable<
-  Parameters<typeof Router>[0]['unstable_fetchRscStore']
->;
-type TestFetchRscStore = RouterFetchRscStore & {
-  __testElements?: ElementsMap | undefined;
-};
 type IntersectionObserverMockInstance = IntersectionObserver & {
   callback: IntersectionObserverCallback;
 };
 
-const createRefetchMock = () =>
-  vi.fn<ReturnType<typeof useRefetch>>(async () => ({}));
+// Elements the mocked `Root` provides for the current render. Hoisted so the
+// `vi.mock` factory can read it.
+const testHoisted = vi.hoisted(() => ({
+  elements: {} as Record<string, unknown>,
+}));
+
+const createDeferred = <T,>() => {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
 
 const resolvedThenable = <T,>(value: T): Promise<T> =>
   Object.assign(Promise.resolve(value), {
     status: 'fulfilled' as const,
     value,
   });
+
+const createRefetchMock = () =>
+  vi.fn<ReturnType<typeof useRefetch>>(async () => ({}));
 
 const getRefetchMock = () => {
   const results = vi.mocked(useRefetch).mock.results;
@@ -98,11 +133,6 @@ const getIntersectionObserverMockInstance = () => {
   throw new Error('IntersectionObserver was not constructed');
 };
 
-const createMockFetchRscStore = (elements: ElementsMap): RouterFetchRscStore =>
-  ({
-    __testElements: elements,
-  }) as TestFetchRscStore;
-
 vi.mock('react-dom', async () => {
   const actual = await vi.importActual<typeof import('react-dom')>('react-dom');
   return {
@@ -111,6 +141,17 @@ vi.mock('react-dom', async () => {
   };
 });
 
+vi.mock('react-server-dom-webpack/client', () => ({
+  default: {
+    createFromFetch: vi.fn(async (responsePromise: Promise<Response>) => {
+      await responsePromise;
+      return {};
+    }),
+    encodeReply: vi.fn(async () => ''),
+    createTemporaryReferenceSet: vi.fn(() => new Map()),
+  },
+}));
+
 vi.mock('../src/minimal/client.js', async () => {
   const actual = await vi.importActual<
     typeof import('../src/minimal/client.js')
@@ -118,22 +159,15 @@ vi.mock('../src/minimal/client.js', async () => {
 
   return {
     ...actual,
-    Root: vi.fn((props: Parameters<typeof actual.Root>[0]) => {
-      const fetchRscStore = props.fetchRscStore as
-        | TestFetchRscStore
-        | undefined;
-      if (fetchRscStore) {
-        fetchRscStore.e = [
-          props.initialRscPath || '',
-          props.initialRscParams,
-          resolvedThenable({
-            root: <Children />,
-            ...(fetchRscStore.__testElements || {}),
-          }),
-        ];
-      }
-      return actual.Root(props);
-    }),
+    Root: vi.fn((props: Parameters<typeof actual.Root>[0]) =>
+      actual.INTERNAL_ServerRoot({
+        elementsPromise: resolvedThenable({
+          root: <Children />,
+          ...testHoisted.elements,
+        }),
+        children: props.children,
+      }),
+    ),
     unstable_prefetchRsc: vi.fn(),
     useRefetch: vi.fn(),
   };
@@ -166,17 +200,11 @@ const renderRouter = async (
   props: Parameters<typeof Router>[0],
   elements: ElementsMap,
 ) => {
-  type RouterWithFetchRscStoreProps = Parameters<typeof Router>[0] & {
-    unstable_fetchRscStore?: RouterFetchRscStore | undefined;
-  };
-  const RouterWithFetchRscStore = Router as unknown as (
-    props: RouterWithFetchRscStoreProps,
-  ) => ReactElement;
+  testHoisted.elements = elements;
   return renderApp(
-    <RouterWithFetchRscStore
-      {...(props || {})}
-      unstable_fetchRscStore={createMockFetchRscStore(elements)}
-    />,
+    <Unstable_SearchCodecsProvider searchCodecs={[postsSearchCodec]}>
+      <Router {...(props || {})} />
+    </Unstable_SearchCodecsProvider>,
   );
 };
 
@@ -184,28 +212,23 @@ const renderRouterInStrictMode = async (
   props: Parameters<typeof Router>[0],
   elements: ElementsMap,
 ) => {
-  type RouterWithFetchRscStoreProps = Parameters<typeof Router>[0] & {
-    unstable_fetchRscStore?: RouterFetchRscStore | undefined;
-  };
-  const RouterWithFetchRscStore = Router as unknown as (
-    props: RouterWithFetchRscStoreProps,
-  ) => ReactElement;
+  testHoisted.elements = elements;
   return renderApp(
     <StrictMode>
-      <RouterWithFetchRscStore
-        {...(props || {})}
-        unstable_fetchRscStore={createMockFetchRscStore(elements)}
-      />
+      <Unstable_SearchCodecsProvider searchCodecs={[postsSearchCodec]}>
+        <Router {...(props || {})} />
+      </Unstable_SearchCodecsProvider>
     </StrictMode>,
   );
 };
 
-const renderWithMinimalRoot = (element: ReactElement, elements: ElementsMap) =>
-  renderApp(
-    <Root initialRscPath="" fetchRscStore={createMockFetchRscStore(elements)}>
-      {element}
-    </Root>,
-  );
+const renderWithMinimalRoot = (
+  element: ReactElement,
+  elements: ElementsMap,
+) => {
+  testHoisted.elements = elements;
+  return renderApp(<Root initialRscPath="">{element}</Root>);
+};
 
 beforeAll(async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -220,10 +243,16 @@ afterAll(() => {
 beforeEach(() => {
   window.history.replaceState({}, '', '/start');
 
+  delete (globalThis as Record<string, unknown>).__WAKU_PREFETCHED__;
+  testHoisted.elements = {};
+
   vi.mocked(useRefetch).mockReset();
   vi.mocked(useRefetch).mockReturnValue(createRefetchMock());
   vi.mocked(preloadModule).mockClear();
-  vi.mocked(prefetchRsc).mockClear();
+  vi.mocked(prefetchRsc).mockReset();
+  // prefetchRsc returns the decoded Promise<Elements>; default to an empty
+  // shell so prefetchRoute's cache wiring has a promise to track.
+  vi.mocked(prefetchRsc).mockReturnValue(resolvedThenable({}));
   vi.mocked(Root).mockClear();
 
   const IntersectionObserverMock = vi.fn(function (
@@ -242,6 +271,7 @@ beforeEach(() => {
       disconnect,
       unobserve,
       takeRecords,
+      scrollMargin: '',
     };
     return instance;
   });
@@ -259,8 +289,72 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+describe('router navigation method path typing', () => {
+  test('prefetch, push, and replace accept the same targets (route href or structured)', () => {
+    // prefetch now mirrors push/replace: a typed route href or a structured
+    // target. RouteConfig.paths is not augmented here, so RouteHref is `string`
+    // and a computed string is still accepted; the rejection of computed
+    // strings in a typed-route app is proven in the augmented fs-router
+    // fixture (router-target-typing.ts, redirect-typing.ts).
+    // Parameters<> on an overloaded type resolves the structured overload, so
+    // this equality asserts the structured form matches; the closure below
+    // exercises the href form.
+    type PrefetchArg = Parameters<RouterApi['prefetch']>[0];
+    type PushArg = Parameters<RouterApi['push']>[0];
+    expectType<TypeEqual<PrefetchArg, PushArg>>(true);
+
+    // Type-level assertions; the closure is never invoked.
+    const assertTypes = (router: RouterApi) => {
+      void router.prefetch('/x');
+      void router.push('/x');
+      void router.replace('/x');
+      void router.prefetch({ to: '/posts/[slug]', params: { slug: 'a' } });
+      void router.push({ to: '/posts/[slug]', params: { slug: 'a' } });
+      void router.replace({ to: '/posts/[slug]', params: { slug: 'a' } });
+    };
+    expect(typeof assertTypes).toBe('function');
+  });
+});
+
 describe('router/client utilities', () => {
-  test('parses route path/query/hash and normalizes trailing suffixes', () => {
+  test('SearchCodecsProvider throws on a duplicate codec id', async () => {
+    const a = { id: 'dup', parse: () => ({}), serialize: () => '' } as const;
+    const b = {
+      id: 'dup',
+      parse: () => ({ x: 1 }),
+      serialize: () => '',
+    } as const;
+    await expect(
+      renderApp(
+        <Unstable_SearchCodecsProvider searchCodecs={[a, b]}>
+          <div />
+        </Unstable_SearchCodecsProvider>,
+      ),
+    ).rejects.toThrow(/Duplicate search codec id/);
+  });
+
+  test('SearchCodecsProvider warns on and ignores non-codec values', async () => {
+    const codec = {
+      id: 'real',
+      parse: () => ({}),
+      serialize: () => '',
+    } as const;
+    const notCodec = { id: 3, first: 'react', last: 'js' };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const view = await renderApp(
+      <Unstable_SearchCodecsProvider searchCodecs={{ codec, notCodec }}>
+        <div />
+      </Unstable_SearchCodecsProvider>,
+    );
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('not a search codec'),
+      notCodec,
+    );
+    warn.mockRestore();
+    view.unmount();
+  });
+
+  test('parses route path/query/hash and canonicalizes path from pathname', () => {
     const route = unstable_parseRoute(
       new URL('http://localhost/foo/index.html?count=2#hash'),
     );
@@ -276,15 +370,13 @@ describe('router/client utilities', () => {
       query: 'q=1',
       hash: '',
     });
-  });
 
-  test('reads httpstatus meta content', () => {
-    expect(unstable_getHttpStatusFromMeta()).toBeUndefined();
-    const meta = document.createElement('meta');
-    meta.setAttribute('name', 'httpstatus');
-    meta.setAttribute('content', '404');
-    document.head.append(meta);
-    expect(unstable_getHttpStatusFromMeta()).toBe('404');
+    const route3 = unstable_parseRoute(new URL('http://localhost/baz/?q=1'));
+    expect(route3).toEqual({
+      path: '/baz',
+      query: 'q=1',
+      hash: '',
+    });
   });
 
   test('returns deterministic route/slice slot ids', () => {
@@ -405,30 +497,280 @@ describe('useRouter + Link with context', () => {
     expect(changeRoute).toHaveBeenNthCalledWith(
       3,
       { path: '/start', query: '', hash: '' },
-      { shouldScroll: true },
+      { shouldScroll: true, refetch: true },
     );
     const firstUrl = (
       (changeRoute.mock.calls[0] as unknown[] | undefined)?.[1] as
-        | { url?: URL }
-        | undefined
+        { url?: URL } | undefined
     )?.url;
     expect(firstUrl?.href).toContain('/start?query=1');
     const secondUrl = (
       (changeRoute.mock.calls[1] as unknown[] | undefined)?.[1] as
-        | { url?: URL }
-        | undefined
+        { url?: URL } | undefined
     )?.url;
     expect(secondUrl?.href).toContain('/start?query=2');
     expect(pushStateSpy).not.toHaveBeenCalled();
     expect(replaceStateSpy).not.toHaveBeenCalled();
     expect(backSpy).toHaveBeenCalledTimes(1);
     expect(forwardSpy).toHaveBeenCalledTimes(1);
-    expect(prefetchRoute).toHaveBeenCalledWith({
-      path: '/prefetch',
-      query: 'x=1',
-      hash: '#h',
-    });
+    expect(prefetchRoute).toHaveBeenCalledWith(
+      {
+        path: '/prefetch',
+        query: 'x=1',
+        hash: '#h',
+      },
+      undefined,
+    );
     expect(capture.router.unstable_events).toBe(routeChangeEvents);
+
+    view.unmount();
+  });
+
+  test('push/replace execute a structured target through changeRoute', async () => {
+    const capture = { router: null as RouterApi | null };
+    const setRouter = (router: RouterApi) => {
+      capture.router = router;
+    };
+    const changeRoute = vi.fn(async () => {});
+
+    const Probe = () => {
+      setRouter(useRouter() as unknown as RouterApi);
+      return null;
+    };
+
+    const view = await renderApp(
+      <Unstable_SearchCodecsProvider searchCodecs={[postsSearchCodec]}>
+        <RouterContext
+          value={{
+            route: { path: '/start', query: '', hash: '' },
+            changeRoute,
+            prefetchRoute: vi.fn(),
+            routeChangeEvents: { on: vi.fn(), off: vi.fn() },
+            fetchingSlices: new Set(),
+          }}
+        >
+          <Probe />
+        </RouterContext>
+      </Unstable_SearchCodecsProvider>,
+    );
+
+    if (!capture.router) {
+      throw new Error('router was not initialized');
+    }
+
+    await act(async () => {
+      await capture.router!.push({
+        to: '/posts/[slug]',
+        params: { slug: 'a b/c' },
+        search: { tab: 'comments' },
+        hash: 'top',
+      });
+      await capture.router!.replace({
+        to: '/posts/[slug]',
+        params: { slug: 'a b/c' },
+        search: { tab: 'comments' },
+        hash: 'top',
+      });
+    });
+
+    const expectedRoute = {
+      path: '/posts/a%20b%2Fc',
+      query: 'tab=comments',
+      hash: '#top',
+    };
+    expect(changeRoute).toHaveBeenNthCalledWith(
+      1,
+      expectedRoute,
+      expect.objectContaining({ mode: 'push', url: expect.any(URL) }),
+    );
+    expect(changeRoute).toHaveBeenNthCalledWith(
+      2,
+      expectedRoute,
+      expect.objectContaining({ mode: 'replace', url: expect.any(URL) }),
+    );
+    const pushedUrl = (
+      (changeRoute.mock.calls[0] as unknown[] | undefined)?.[1] as
+        { url?: URL } | undefined
+    )?.url;
+    expect(pushedUrl?.href).toContain('/posts/a%20b%2Fc?tab=comments#top');
+
+    view.unmount();
+  });
+
+  test('prefetch resolves string and structured targets under a basePath', async () => {
+    vi.stubEnv('WAKU_CONFIG_BASE_PATH', '/base/');
+    try {
+      expect(import.meta.env.WAKU_CONFIG_BASE_PATH).toBe('/base/');
+      const capture = { router: null as RouterApi | null };
+      const prefetchRoute = vi.fn();
+      const Probe = () => {
+        capture.router = useRouter() as unknown as RouterApi;
+        return null;
+      };
+
+      const view = await renderApp(
+        <Unstable_SearchCodecsProvider searchCodecs={[postsSearchCodec]}>
+          <RouterContext
+            value={{
+              route: { path: '/start', query: '', hash: '' },
+              changeRoute: vi.fn(async () => {}),
+              prefetchRoute,
+              routeChangeEvents: { on: vi.fn(), off: vi.fn() },
+              fetchingSlices: new Set(),
+            }}
+          >
+            <Probe />
+          </RouterContext>
+        </Unstable_SearchCodecsProvider>,
+      );
+
+      if (!capture.router) {
+        throw new Error('router was not initialized');
+      }
+
+      await act(async () => {
+        capture.router!.prefetch('/static');
+        capture.router!.prefetch({
+          to: '/posts/[slug]',
+          params: { slug: 'a' },
+        });
+      });
+
+      expect(prefetchRoute).toHaveBeenNthCalledWith(
+        1,
+        {
+          path: '/static',
+          query: '',
+          hash: '',
+        },
+        undefined,
+      );
+      expect(prefetchRoute).toHaveBeenNthCalledWith(
+        2,
+        {
+          path: '/posts/a',
+          query: '',
+          hash: '',
+        },
+        undefined,
+      );
+
+      view.unmount();
+    } finally {
+      vi.stubEnv('WAKU_CONFIG_BASE_PATH', '/');
+    }
+  });
+
+  test('useParams returns decoded params for the matching route', async () => {
+    const capture = { params: undefined as unknown };
+    const Probe = () => {
+      capture.params = useParams({ from: '/posts/[slug]' });
+      return null;
+    };
+
+    const view = await renderApp(
+      <RouterContext
+        value={{
+          route: { path: '/posts/a%20b', query: '', hash: '' },
+          changeRoute: vi.fn(async () => {}),
+          prefetchRoute: vi.fn(),
+          routeChangeEvents: { on: vi.fn(), off: vi.fn() },
+          fetchingSlices: new Set(),
+        }}
+      >
+        <Probe />
+      </RouterContext>,
+    );
+
+    expect(capture.params).toEqual({ slug: 'a b' });
+    view.unmount();
+  });
+
+  test('useParams returns null when the pattern does not match', async () => {
+    const capture = { params: undefined as unknown };
+    const Probe = () => {
+      capture.params = useParams({ from: '/posts/[slug]' });
+      return null;
+    };
+
+    const view = await renderApp(
+      <RouterContext
+        value={{
+          route: { path: '/about', query: '', hash: '' },
+          changeRoute: vi.fn(async () => {}),
+          prefetchRoute: vi.fn(),
+          routeChangeEvents: { on: vi.fn(), off: vi.fn() },
+          fetchingSlices: new Set(),
+        }}
+      >
+        <Probe />
+      </RouterContext>,
+    );
+
+    expect(capture.params).toBeNull();
+    view.unmount();
+  });
+
+  test('useParams params are typed from the pattern', () => {
+    // Type-level assertions; the component is never rendered.
+    const TypeProbe = () => {
+      const slugParams = useParams({ from: '/posts/[slug]' });
+      if (slugParams) {
+        const slug: string = slugParams.slug;
+        void slug;
+        // @ts-expect-error unknown param name
+        void slugParams.id;
+      }
+      const catchAllParams = useParams({ from: '/docs/[...path]' });
+      if (catchAllParams) {
+        const path: string[] = catchAllParams.path;
+        void path;
+      }
+      return null;
+    };
+    expect(typeof TypeProbe).toBe('function');
+  });
+
+  test('useParams re-renders when the route path changes', async () => {
+    const capture = { params: undefined as unknown };
+    let setRoute:
+      | ((route: { path: string; query: string; hash: string }) => void)
+      | undefined;
+
+    const Probe = () => {
+      capture.params = useParams({ from: '/posts/[slug]' });
+      return null;
+    };
+
+    const Harness = () => {
+      const [route, setRouteState] = useState({
+        path: '/posts/a',
+        query: '',
+        hash: '',
+      });
+      setRoute = setRouteState;
+      return (
+        <RouterContext
+          value={{
+            route,
+            changeRoute: vi.fn(async () => {}),
+            prefetchRoute: vi.fn(),
+            routeChangeEvents: { on: vi.fn(), off: vi.fn() },
+            fetchingSlices: new Set(),
+          }}
+        >
+          <Probe />
+        </RouterContext>
+      );
+    };
+
+    const view = await renderApp(<Harness />);
+    expect(capture.params).toEqual({ slug: 'a' });
+
+    await act(async () => {
+      setRoute!({ path: '/posts/b', query: '', hash: '' });
+    });
+    expect(capture.params).toEqual({ slug: 'b' });
 
     view.unmount();
   });
@@ -466,11 +808,9 @@ describe('useRouter + Link with context', () => {
     await flush();
 
     expect(normalClick.defaultPrevented).toBe(true);
-    expect(prefetchRoute).toHaveBeenCalledWith({
-      path: '/next',
-      query: '',
-      hash: '',
-    });
+    // a click only preloads modules; a fetch started here could never be
+    // reused, since changeRoute looks the cache up in the same task
+    expect(prefetchRoute).not.toHaveBeenCalled();
     expect(changeRoute).toHaveBeenCalledTimes(1);
     expect(changeRoute).toHaveBeenCalledWith(
       { path: '/next', query: '', hash: '' },
@@ -482,8 +822,7 @@ describe('useRouter + Link with context', () => {
     );
     const firstUrl = (
       (changeRoute.mock.calls[0] as unknown[] | undefined)?.[1] as
-        | { url?: URL }
-        | undefined
+        { url?: URL } | undefined
     )?.url;
     expect(firstUrl?.href).toContain('/next');
 
@@ -504,6 +843,130 @@ describe('useRouter + Link with context', () => {
     expect(changeRoute).toHaveBeenCalledTimes(1);
 
     view.unmount();
+  });
+
+  test('Link re-scrolls to the same hash on a repeated click', async () => {
+    const changeRoute = vi.fn(async () => {});
+    const prefetchRoute = vi.fn();
+    // Same href as the link's resolved target, so `internalOnClick` takes the
+    // "no route change" path that previously bailed out entirely.
+    window.history.replaceState({}, '', '/start#target');
+
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {
+      return;
+    });
+    const scrollYDescriptor = Object.getOwnPropertyDescriptor(
+      window,
+      'scrollY',
+    );
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      value: 100,
+    });
+    const hashTarget = document.createElement('div');
+    hashTarget.id = 'target';
+    const getBoundingClientRectSpy = vi
+      .spyOn(hashTarget, 'getBoundingClientRect')
+      .mockReturnValue({ top: 30 } as DOMRect);
+    document.body.append(hashTarget);
+
+    const view = await renderApp(
+      <RouterContext
+        value={{
+          route: { path: '/start', query: '', hash: '#target' },
+          changeRoute,
+          prefetchRoute,
+          routeChangeEvents: { on: vi.fn(), off: vi.fn() },
+          fetchingSlices: new Set(),
+        }}
+      >
+        <Link to="/start#target" data-testid="hash-link">
+          hash
+        </Link>
+      </RouterContext>,
+    );
+    try {
+      const link = view.container.querySelector('[data-testid="hash-link"]')!;
+      await act(async () => {
+        link.dispatchEvent(
+          new MouseEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      // No route change (the href is unchanged), but it should still scroll.
+      expect(changeRoute).not.toHaveBeenCalled();
+      expect(scrollToSpy).toHaveBeenCalledWith({
+        left: 0,
+        top: 130,
+        behavior: 'auto',
+      });
+    } finally {
+      view.unmount();
+      scrollToSpy.mockRestore();
+      getBoundingClientRectSpy.mockRestore();
+      hashTarget.remove();
+      window.history.replaceState({}, '', '/');
+      if (scrollYDescriptor) {
+        Object.defineProperty(window, 'scrollY', scrollYDescriptor);
+      } else {
+        Reflect.deleteProperty(window, 'scrollY');
+      }
+    }
+  });
+
+  test('Link with scroll={false} does not re-scroll on a same-hash click', async () => {
+    const changeRoute = vi.fn(async () => {});
+    const prefetchRoute = vi.fn();
+    window.history.replaceState({}, '', '/start#target');
+
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {
+      return;
+    });
+    const hashTarget = document.createElement('div');
+    hashTarget.id = 'target';
+    document.body.append(hashTarget);
+
+    const view = await renderApp(
+      <RouterContext
+        value={{
+          route: { path: '/start', query: '', hash: '#target' },
+          changeRoute,
+          prefetchRoute,
+          routeChangeEvents: { on: vi.fn(), off: vi.fn() },
+          fetchingSlices: new Set(),
+        }}
+      >
+        <Link to="/start#target" scroll={false} data-testid="hash-link">
+          hash
+        </Link>
+      </RouterContext>,
+    );
+    try {
+      const link = view.container.querySelector('[data-testid="hash-link"]')!;
+      await act(async () => {
+        link.dispatchEvent(
+          new MouseEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      expect(changeRoute).not.toHaveBeenCalled();
+      expect(scrollToSpy).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      scrollToSpy.mockRestore();
+      hashTarget.remove();
+      window.history.replaceState({}, '', '/');
+    }
   });
 
   test('Link intercepts external, target, and download clicks', async () => {
@@ -568,7 +1031,7 @@ describe('useRouter + Link with context', () => {
     expect(secondTargetClick.defaultPrevented).toBe(true);
     expect(downloadClick.defaultPrevented).toBe(true);
     expect(secondDownloadClick.defaultPrevented).toBe(true);
-    expect(prefetchRoute).toHaveBeenCalledTimes(5);
+    expect(prefetchRoute).not.toHaveBeenCalled();
     expect(changeRoute).toHaveBeenCalledTimes(5);
     expect(warnSpy).toHaveBeenCalledTimes(4);
     expect(warnSpy).toHaveBeenCalledWith(
@@ -598,8 +1061,8 @@ describe('useRouter + Link with context', () => {
       >
         <Link
           to="/next"
-          unstable_prefetchOnEnter
-          unstable_prefetchOnView
+          unstable_prefetchOnEnter={{}}
+          unstable_prefetchOnView={{}}
           onMouseEnter={onMouseEnter}
         >
           next
@@ -613,11 +1076,14 @@ describe('useRouter + Link with context', () => {
     }
 
     link.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-    expect(prefetchRoute).toHaveBeenCalledWith({
-      path: '/next',
-      query: '',
-      hash: '',
-    });
+    expect(prefetchRoute).toHaveBeenCalledWith(
+      {
+        path: '/next',
+        query: '',
+        hash: '',
+      },
+      {},
+    );
     expect(onMouseEnter).toHaveBeenCalledTimes(1);
 
     const observer = getIntersectionObserverMockInstance();
@@ -675,7 +1141,7 @@ describe('useRouter + Link with context', () => {
     expect(changeRoute).toHaveBeenCalledWith(
       { path: '/next', query: '', hash: '' },
       expect.objectContaining({
-        unstable_startTransition: unstableStartTransition,
+        startTransition: unstableStartTransition,
       }),
     );
 
@@ -795,7 +1261,7 @@ describe('Slice', () => {
     const slotId = unstable_getSliceSlotId('slice-1');
     const elements = {
       [slotId]: <div>loaded</div>,
-      [`${IS_STATIC_ID}:${slotId}`]: true,
+      [`${ETAG_ID_PREFIX}${slotId}`]: IMMUTABLE_ETAG,
     };
 
     const view = await renderWithMinimalRoot(
@@ -824,7 +1290,7 @@ describe('Slice', () => {
     const slotId = unstable_getSliceSlotId('slice-1');
     const elements = {
       [slotId]: <div>loaded</div>,
-      [`${IS_STATIC_ID}:${slotId}`]: false,
+      [`${ETAG_ID_PREFIX}${slotId}`]: 'v1',
     };
 
     const view = await renderWithMinimalRoot(
@@ -853,7 +1319,7 @@ describe('Slice', () => {
   test('logs refetch failures and clears fetching set', async () => {
     const fetchingSlices = new Set<string>();
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const refetch = createRefetchMock();
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(async () => ({}));
     refetch.mockRejectedValueOnce(new Error('slice failed'));
     vi.mocked(useRefetch).mockReturnValue(refetch);
 
@@ -917,12 +1383,10 @@ describe('Router integration', () => {
     );
 
     const rootProps = vi.mocked(Root).mock.calls[0]?.[0] as
-      | Parameters<typeof Root>[0]
-      | undefined;
+      Parameters<typeof Root>[0] | undefined;
     expect(rootProps?.initialRscPath).toBe(unstable_encodeRoutePath('/start'));
     const initialParams = rootProps?.initialRscParams as
-      | URLSearchParams
-      | undefined;
+      URLSearchParams | undefined;
     expect(initialParams).toBeDefined();
     expect(initialParams!.get('query')).toBe('a=1');
     expect(capture.router?.hash).toBe('#hash');
@@ -930,11 +1394,8 @@ describe('Router integration', () => {
     view.unmount();
   });
 
-  test('uses /404 as initial route when httpstatus meta is 404', async () => {
-    const meta = document.createElement('meta');
-    meta.setAttribute('name', 'httpstatus');
-    meta.setAttribute('content', '404');
-    document.head.append(meta);
+  test('uses route data as initial route', async () => {
+    window.history.replaceState({}, '', '/missing');
 
     const capture = { router: null as RouterApi | null };
     const Probe = makeProbe(capture);
@@ -945,9 +1406,38 @@ describe('Router integration', () => {
       [IS_STATIC_ID]: true,
     };
 
-    const view = await renderRouter({}, elements);
+    const view = await renderRouterInStrictMode({}, elements);
     expect(capture.router?.path).toBe('/404');
     view.unmount();
+  });
+
+  test('registers its callServer listener once, and removes it on unmount (StrictMode)', async () => {
+    // The store is a module-level singleton; 'l' is CALL_SERVER_ELEMENTS_LISTENERS.
+    // NOTE: the etags-header *fetch enhancer* ('f') is no longer owned by the
+    // router; it moved into the minimal layer (covered by the minimal
+    // carry/replay test). The router keeps only the callServer listener.
+    const store = fetchRscStore as unknown as Record<string, unknown>;
+    delete store.l;
+    const size = (key: string) =>
+      (store[key] as Set<unknown> | undefined)?.size ?? 0;
+
+    const elements = {
+      [unstable_getRouteSlotId('/start')]: <div>start</div>,
+      [ROUTE_ID]: ['/start', ''],
+      [IS_STATIC_ID]: true,
+    };
+    const view = await renderRouterInStrictMode(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+
+    // Registered exactly once despite StrictMode's mount/unmount/mount cycle.
+    expect(size('l')).toBe(1);
+
+    view.unmount();
+
+    // Fully unregistered on unmount, so nothing leaks into later RSC requests.
+    expect(size('l')).toBe(0);
   });
 
   test('push performs refetch for dynamic routes and emits start/complete events', async () => {
@@ -995,12 +1485,183 @@ describe('Router integration', () => {
     view.unmount();
   });
 
+  test('push accepts a structured target and builds the href', async () => {
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+
+    const elements = {
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+      [unstable_getRouteSlotId('/posts/hello')]: <Probe />,
+      [ROUTE_ID]: ['/start', ''],
+      [IS_STATIC_ID]: false,
+    };
+
+    const view = await renderRouter(
+      {
+        initialRoute: { path: '/start', query: '', hash: '' },
+      },
+      elements,
+    );
+
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+    const refetch = getRefetchMock();
+
+    await act(async () => {
+      await capture.router!.push({
+        to: '/posts/[slug]',
+        params: { slug: 'hello' },
+        search: { tab: 'comments' },
+      });
+    });
+
+    expect(refetch).toHaveBeenCalledTimes(1);
+    expect(refetch.mock.calls[0]?.[0]).toBe(
+      unstable_encodeRoutePath('/posts/hello'),
+    );
+    expect(capture.router.path).toBe('/posts/hello');
+    expect(capture.router.query).toBe('tab=comments');
+
+    view.unmount();
+  });
+
+  test('link transitions still write committed history after pathname drift', async () => {
+    const PendingLabel = () => {
+      const { pending } = useNavigationStatus();
+      return pending ? <div>Pending...</div> : null;
+    };
+    const firstNavigation = createDeferred<Record<string, unknown>>();
+    const secondNavigation = createDeferred<Record<string, unknown>>();
+    const thirdNavigation = createDeferred<Record<string, unknown>>();
+    const refetch = vi
+      .fn<ReturnType<typeof useRefetch>>()
+      .mockImplementationOnce(() => firstNavigation.promise)
+      .mockImplementationOnce(() => secondNavigation.promise)
+      .mockImplementationOnce(() => thirdNavigation.promise);
+    vi.mocked(useRefetch).mockReturnValue(refetch);
+    window.history.replaceState({}, '', '/one');
+
+    const view = await renderRouterInStrictMode(
+      {
+        initialRoute: { path: '/one', query: '', hash: '' },
+      },
+      {
+        [unstable_getRouteSlotId('/one')]: (
+          <>
+            <h1>Page 1</h1>
+            <Link to="/two">
+              Go to two
+              <PendingLabel />
+            </Link>
+          </>
+        ),
+        [unstable_getRouteSlotId('/two')]: (
+          <>
+            <h1>Page 2</h1>
+            <Link to="/three">
+              Go to three
+              <PendingLabel />
+            </Link>
+          </>
+        ),
+        [unstable_getRouteSlotId('/three')]: (
+          <>
+            <h1>Page 3</h1>
+            <Link to="/two">
+              Go back to two
+              <PendingLabel />
+            </Link>
+          </>
+        ),
+        [ROUTE_ID]: ['/one', ''],
+        [IS_STATIC_ID]: false,
+      },
+    );
+
+    try {
+      const clickLink = async (text: string) => {
+        const link = Array.from(view.container.querySelectorAll('a')).find(
+          (anchor) => anchor.textContent === text,
+        ) as HTMLAnchorElement | undefined;
+        if (!link) {
+          throw new Error(`Link not found: ${text}`);
+        }
+        await act(async () => {
+          link.dispatchEvent(
+            new MouseEvent('click', {
+              bubbles: true,
+              cancelable: true,
+              button: 0,
+            }),
+          );
+          await Promise.resolve();
+        });
+      };
+
+      expect(window.location.pathname).toBe('/one');
+      expect(view.container.textContent).toContain('Page 1');
+
+      await clickLink('Go to two');
+      expect(view.container.textContent).toContain('Pending...');
+      expect(view.container.textContent).toContain('Page 1');
+      expect(window.location.pathname).toBe('/one');
+
+      firstNavigation.resolve({
+        [ROUTE_ID]: ['/two', ''],
+        [IS_STATIC_ID]: false,
+      });
+      await flush();
+
+      expect(view.container.textContent).toContain('Page 2');
+      expect(window.location.pathname).toBe('/two');
+
+      await clickLink('Go to three');
+      expect(view.container.textContent).toContain('Pending...');
+      expect(view.container.textContent).toContain('Page 2');
+      expect(window.location.pathname).toBe('/two');
+      window.history.replaceState({}, '', '/one');
+      expect(window.location.pathname).toBe('/one');
+
+      secondNavigation.resolve({
+        [ROUTE_ID]: ['/three', ''],
+        [IS_STATIC_ID]: false,
+      });
+      await flush();
+
+      expect(view.container.textContent).toContain('Page 3');
+      expect(window.location.pathname).toBe('/three');
+
+      await clickLink('Go back to two');
+      expect(view.container.textContent).toContain('Pending...');
+      expect(view.container.textContent).toContain('Page 3');
+      expect(window.location.pathname).toBe('/three');
+
+      thirdNavigation.resolve({
+        [ROUTE_ID]: ['/two', ''],
+        [IS_STATIC_ID]: false,
+      });
+      await flush();
+
+      expect(view.container.textContent).toContain('Page 2');
+      expect(window.location.pathname).toBe('/two');
+    } finally {
+      view.unmount();
+    }
+  });
+
   test('push to a new path with hash scrolls using destination hash after history write', async () => {
     const capture = { router: null as RouterApi | null };
     const Probe = makeProbe(capture);
+    const NextRoute = () => (
+      <>
+        <Probe />
+        <div id="target">target</div>
+      </>
+    );
     const elements = {
       [unstable_getRouteSlotId('/start')]: <Probe />,
-      [unstable_getRouteSlotId('/next')]: <Probe />,
+      [unstable_getRouteSlotId('/next')]: <NextRoute />,
       [ROUTE_ID]: ['/start', ''],
       [IS_STATIC_ID]: false,
     };
@@ -1020,12 +1681,24 @@ describe('Router integration', () => {
       configurable: true,
       value: 100,
     });
-    const hashTarget = document.createElement('div');
-    hashTarget.id = 'target';
     const getBoundingClientRectSpy = vi
-      .spyOn(hashTarget, 'getBoundingClientRect')
-      .mockReturnValue({ top: 40 } as DOMRect);
-    document.body.append(hashTarget);
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.id === 'target') {
+          return { top: 40 } as DOMRect;
+        }
+        return {
+          bottom: 0,
+          height: 0,
+          left: 0,
+          right: 0,
+          top: 0,
+          width: 0,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      });
 
     const view = await renderRouter(
       {
@@ -1034,6 +1707,7 @@ describe('Router integration', () => {
       elements,
     );
     try {
+      document.body.append(view.container);
       if (!capture.router) {
         throw new Error('router not initialized');
       }
@@ -1041,6 +1715,7 @@ describe('Router integration', () => {
       await act(async () => {
         await capture.router!.push('/next#target');
       });
+      await flush();
 
       expect(scrollToSpy).toHaveBeenCalledWith({
         left: 0,
@@ -1056,7 +1731,90 @@ describe('Router integration', () => {
     } finally {
       view.unmount();
       getBoundingClientRectSpy.mockRestore();
-      hashTarget.remove();
+      if (scrollYDescriptor) {
+        Object.defineProperty(window, 'scrollY', scrollYDescriptor);
+      } else {
+        Object.defineProperty(window, 'scrollY', {
+          configurable: true,
+          value: 0,
+        });
+      }
+    }
+  });
+
+  test('push to a new path with hash applies scroll-margin-top offset', async () => {
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const NextRoute = () => (
+      <>
+        <Probe />
+        <div id="target" style={{ scrollMarginTop: '24px' }}>
+          target
+        </div>
+      </>
+    );
+    const elements = {
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+      [unstable_getRouteSlotId('/next')]: <NextRoute />,
+      [ROUTE_ID]: ['/start', ''],
+      [IS_STATIC_ID]: false,
+    };
+
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {
+      return;
+    });
+    const scrollYDescriptor = Object.getOwnPropertyDescriptor(
+      window,
+      'scrollY',
+    );
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      value: 100,
+    });
+    const getBoundingClientRectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.id === 'target') {
+          return { top: 40 } as DOMRect;
+        }
+        return {
+          bottom: 0,
+          height: 0,
+          left: 0,
+          right: 0,
+          top: 0,
+          width: 0,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      });
+
+    const view = await renderRouter(
+      {
+        initialRoute: { path: '/start', query: '', hash: '' },
+      },
+      elements,
+    );
+    try {
+      document.body.append(view.container);
+      if (!capture.router) {
+        throw new Error('router not initialized');
+      }
+
+      await act(async () => {
+        await capture.router!.push('/next#target');
+      });
+      await flush();
+
+      expect(scrollToSpy).toHaveBeenCalledWith({
+        left: 0,
+        top: 116,
+        behavior: 'instant',
+      });
+    } finally {
+      view.unmount();
+      getBoundingClientRectSpy.mockRestore();
       if (scrollYDescriptor) {
         Object.defineProperty(window, 'scrollY', scrollYDescriptor);
       } else {
@@ -1170,6 +1928,148 @@ describe('Router integration', () => {
     }
   });
 
+  test('hash-only push scrolls to a percent-encoded (non-ASCII) hash target', async () => {
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+      [ROUTE_ID]: ['/start', ''],
+      [IS_STATIC_ID]: false,
+    };
+
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {
+      return;
+    });
+    const scrollYDescriptor = Object.getOwnPropertyDescriptor(
+      window,
+      'scrollY',
+    );
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      value: 100,
+    });
+    // `%E6%97%A5...` is the percent-encoded form of the id "日本語見出し", which
+    // is how `URL.hash` (and therefore `route.hash`) represents a non-ASCII
+    // fragment. Use the encoded form explicitly so the test reproduces the bug
+    // regardless of how the test environment's URL parser encodes the fragment.
+    const encodedHash =
+      '%E6%97%A5%E6%9C%AC%E8%AA%9E%E8%A6%8B%E5%87%BA%E3%81%97';
+    const decodedId = '日本語見出し';
+    const hashTarget = document.createElement('div');
+    hashTarget.id = decodedId;
+    const getBoundingClientRectSpy = vi
+      .spyOn(hashTarget, 'getBoundingClientRect')
+      .mockReturnValue({ top: 30 } as DOMRect);
+    document.body.append(hashTarget);
+
+    const view = await renderRouter(
+      {
+        initialRoute: { path: '/start', query: '', hash: '' },
+      },
+      elements,
+    );
+    try {
+      if (!capture.router) {
+        throw new Error('router not initialized');
+      }
+
+      await act(async () => {
+        await capture.router!.push(`/start#${encodedHash}`);
+      });
+
+      expect(scrollToSpy).toHaveBeenCalledWith({
+        left: 0,
+        top: 130,
+        behavior: 'auto',
+      });
+      expect(decodeURIComponent(window.location.hash)).toBe(`#${decodedId}`);
+    } finally {
+      view.unmount();
+      getBoundingClientRectSpy.mockRestore();
+      hashTarget.remove();
+      if (scrollYDescriptor) {
+        Object.defineProperty(window, 'scrollY', scrollYDescriptor);
+      } else {
+        Object.defineProperty(window, 'scrollY', {
+          configurable: true,
+          value: 0,
+        });
+      }
+    }
+  });
+
+  test('hash-only push prefers the raw hash id over the decoded id', async () => {
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+      [ROUTE_ID]: ['/start', ''],
+      [IS_STATIC_ID]: false,
+    };
+
+    const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {
+      return;
+    });
+    const scrollYDescriptor = Object.getOwnPropertyDescriptor(
+      window,
+      'scrollY',
+    );
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      value: 100,
+    });
+    // Per the HTML fragment navigation algorithm, the raw fragment must be
+    // tried first and the percent-decoded form only as a fallback. With both
+    // ids present, `#a%20b` must scroll to `id="a%20b"`, not `id="a b"`.
+    const rawTarget = document.createElement('div');
+    rawTarget.id = 'a%20b';
+    const decodedTarget = document.createElement('div');
+    decodedTarget.id = 'a b';
+    const rawRectSpy = vi
+      .spyOn(rawTarget, 'getBoundingClientRect')
+      .mockReturnValue({ top: 30 } as DOMRect);
+    const decodedRectSpy = vi
+      .spyOn(decodedTarget, 'getBoundingClientRect')
+      .mockReturnValue({ top: 500 } as DOMRect);
+    document.body.append(rawTarget, decodedTarget);
+
+    const view = await renderRouter(
+      {
+        initialRoute: { path: '/start', query: '', hash: '' },
+      },
+      elements,
+    );
+    try {
+      if (!capture.router) {
+        throw new Error('router not initialized');
+      }
+
+      await act(async () => {
+        await capture.router!.push('/start#a%20b');
+      });
+
+      expect(scrollToSpy).toHaveBeenCalledWith({
+        left: 0,
+        top: 130,
+        behavior: 'auto',
+      });
+    } finally {
+      view.unmount();
+      rawRectSpy.mockRestore();
+      decodedRectSpy.mockRestore();
+      rawTarget.remove();
+      decodedTarget.remove();
+      if (scrollYDescriptor) {
+        Object.defineProperty(window, 'scrollY', scrollYDescriptor);
+      } else {
+        Object.defineProperty(window, 'scrollY', {
+          configurable: true,
+          value: 0,
+        });
+      }
+    }
+  });
+
   test('hash-only push preserves scroll when hash target is missing', async () => {
     const capture = { router: null as RouterApi | null };
     const Probe = makeProbe(capture);
@@ -1243,7 +2143,7 @@ describe('Router integration', () => {
   test('push writes history when refetch fails', async () => {
     const capture = { router: null as RouterApi | null };
     const Probe = makeProbe(capture);
-    const refetch = createRefetchMock();
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(async () => ({}));
     refetch.mockRejectedValueOnce(new Error('refetch failed'));
     vi.mocked(useRefetch).mockReturnValue(refetch);
     const historyPushSpy = vi.spyOn(window.history, 'pushState');
@@ -1355,6 +2255,504 @@ describe('Router integration', () => {
     view.unmount();
   });
 
+  test('a hover prefetch without a router is a no-op', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const errors: unknown[] = [];
+    const onError = (event: ErrorEvent) => {
+      errors.push(event.error);
+      event.preventDefault();
+    };
+    window.addEventListener('error', onError);
+    try {
+      await act(async () => {
+        root.render(
+          <Link to="/next" unstable_prefetchOnEnter={{}}>
+            next
+          </Link>,
+        );
+      });
+      const anchor = container.querySelector('a');
+      if (!anchor) {
+        throw new Error('anchor not rendered');
+      }
+      await act(async () => {
+        anchor.dispatchEvent(
+          new MouseEvent('mouseover', { bubbles: true, cancelable: true }),
+        );
+      });
+      expect(errors).toEqual([]);
+      expect(prefetchRsc).not.toHaveBeenCalled();
+      act(() => root.unmount());
+    } finally {
+      window.removeEventListener('error', onError);
+      container.remove();
+    }
+  });
+
+  // The instant shell: a prefetch for the target is adopted via
+  // `unstable_prefetched` as the navigation's data source, while the eager
+  // merge paints the static shell and the base.
+  const instantNavElements = () => ({
+    [unstable_getRouteSlotId('/start')]: <div>start</div>,
+    [unstable_getRouteSlotId('/next')]: <div>next</div>,
+    [ROUTE_ID]: ['/start', ''],
+    [IS_STATIC_ID]: false,
+    // mark /next's route slot static so the instant branch engages
+    [`${ETAG_ID_PREFIX}${unstable_getRouteSlotId('/next')}`]: IMMUTABLE_ETAG,
+  });
+
+  test('instant nav reuses a prefetched response as data source and base', async () => {
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(async () => ({
+      [ROUTE_ID]: ['/next', ''],
+      [IS_STATIC_ID]: true,
+    }));
+    vi.mocked(useRefetch).mockReturnValue(refetch);
+
+    const shell = {
+      [unstable_getRouteSlotId('/next')]: <div>next-shell</div>,
+      [ROUTE_ID]: ['/next', ''],
+      [IS_STATIC_ID]: true,
+    };
+    const shellPromise = resolvedThenable(shell);
+    vi.mocked(prefetchRsc).mockReturnValue(shellPromise);
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      ...instantNavElements(),
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    // Warm the prefetch cache and let it settle.
+    await act(async () => {
+      capture.router!.prefetch('/next');
+      await flush();
+    });
+
+    await act(async () => {
+      await capture.router!.push('/next', { unstable_instant: true });
+    });
+
+    expect(refetch).toHaveBeenCalledWith(
+      unstable_encodeRoutePath('/next'),
+      expect.any(URLSearchParams),
+      expect.objectContaining({
+        unstable_prefetched: shellPromise,
+        unstable_swr: { pin: expect.any(Function), base: shell },
+      }),
+    );
+
+    view.unmount();
+  });
+
+  test('instant nav adopts an in-flight prefetch as its data source', async () => {
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(async () => ({
+      [ROUTE_ID]: ['/next', ''],
+      [IS_STATIC_ID]: true,
+    }));
+    vi.mocked(useRefetch).mockReturnValue(refetch);
+
+    // Still in flight at navigation time: it started earlier than a fresh
+    // request could, so the navigation adopts it instead of duplicating it.
+    const pending = createDeferred<Record<string, unknown>>();
+    vi.mocked(prefetchRsc).mockReturnValue(pending.promise);
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      ...instantNavElements(),
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    await act(async () => {
+      capture.router!.prefetch('/next');
+    });
+    await act(async () => {
+      const pushed = capture.router!.push('/next', { unstable_instant: true });
+      pending.resolve({ [ROUTE_ID]: ['/next', ''], [IS_STATIC_ID]: true });
+      await pushed;
+    });
+
+    expect(refetch).toHaveBeenCalledWith(
+      unstable_encodeRoutePath('/next'),
+      expect.any(URLSearchParams),
+      expect.objectContaining({
+        unstable_prefetched: pending.promise,
+      }),
+    );
+
+    view.unmount();
+  });
+
+  test('instant nav does not reuse a prefetch for a different query', async () => {
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(async () => ({
+      [ROUTE_ID]: ['/next', ''],
+      [IS_STATIC_ID]: true,
+    }));
+    vi.mocked(useRefetch).mockReturnValue(refetch);
+
+    const shell = {
+      [unstable_getRouteSlotId('/next')]: <div>next-shell</div>,
+      [ROUTE_ID]: ['/next', ''],
+      [IS_STATIC_ID]: true,
+    };
+    vi.mocked(prefetchRsc).mockReturnValue(resolvedThenable(shell));
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      ...instantNavElements(),
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    // Prefetch the target for one query, then instant-navigate with another.
+    await act(async () => {
+      capture.router!.prefetch('/next?q=a');
+      await flush();
+    });
+    await act(async () => {
+      await capture.router!.push('/next?q=b', { unstable_instant: true });
+    });
+
+    // The q=a response must not become the q=b navigation's data source.
+    // It may still ride along as the base: its statics cannot vary by query
+    // and its dynamic slots are only served under a matching etag.
+    expect(refetch).toHaveBeenCalledWith(
+      unstable_encodeRoutePath('/next'),
+      expect.any(URLSearchParams),
+      expect.not.objectContaining({ unstable_prefetched: expect.anything() }),
+    );
+
+    view.unmount();
+  });
+
+  test('non-instant nav adopts an in-flight prefetch as its data source', async () => {
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(async () => ({
+      [ROUTE_ID]: ['/next', ''],
+      [IS_STATIC_ID]: true,
+    }));
+    vi.mocked(useRefetch).mockReturnValue(refetch);
+
+    const pending = createDeferred<Record<string, unknown>>();
+    vi.mocked(prefetchRsc).mockReturnValue(pending.promise);
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      ...instantNavElements(),
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    await act(async () => {
+      capture.router!.prefetch('/next');
+    });
+    await act(async () => {
+      const pushed = capture.router!.push('/next');
+      pending.resolve({ [ROUTE_ID]: ['/next', ''], [IS_STATIC_ID]: true });
+      await pushed;
+    });
+
+    expect(refetch).toHaveBeenCalledWith(
+      unstable_encodeRoutePath('/next'),
+      expect.any(URLSearchParams),
+      expect.objectContaining({
+        unstable_prefetched: pending.promise,
+      }),
+    );
+
+    view.unmount();
+  });
+
+  test('mode once fetches a route only once per session', async () => {
+    const shell = {
+      [unstable_getRouteSlotId('/next')]: <div>next-shell</div>,
+      [`${ETAG_ID_PREFIX}${unstable_getRouteSlotId('/next')}`]: IMMUTABLE_ETAG,
+      [ROUTE_ID]: ['/next', ''],
+      [IS_STATIC_ID]: false,
+    };
+    vi.mocked(prefetchRsc).mockReturnValue(resolvedThenable(shell));
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      ...instantNavElements(),
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    await act(async () => {
+      capture.router!.prefetch('/next', { mode: 'once' });
+      await flush();
+    });
+    await act(async () => {
+      // a repeat trigger, even for a different query, is deduped by rscPath
+      capture.router!.prefetch('/next?q=a', { mode: 'once' });
+      await flush();
+    });
+
+    expect(prefetchRsc).toHaveBeenCalledTimes(1);
+
+    view.unmount();
+  });
+
+  test('mode once dedupes concurrent prefetches by rscPath', async () => {
+    const pending = createDeferred<Record<string, unknown>>();
+    vi.mocked(prefetchRsc).mockReturnValue(pending.promise);
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      ...instantNavElements(),
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    await act(async () => {
+      // the first request is still in flight when the second trigger fires
+      capture.router!.prefetch('/next?q=a', { mode: 'once' });
+      capture.router!.prefetch('/next?q=b', { mode: 'once' });
+    });
+
+    expect(prefetchRsc).toHaveBeenCalledTimes(1);
+
+    view.unmount();
+  });
+
+  test('an evicted route can be warmed once again', async () => {
+    // The store is bounded, so "once" holds while the route stays in it: a
+    // route evicted by newer prefetches is fetched again on a later trigger.
+    vi.mocked(prefetchRsc).mockImplementation(((rscPath: string) =>
+      resolvedThenable({
+        [ROUTE_ID]: [rscPath, ''],
+        [IS_STATIC_ID]: false,
+      })) as never);
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      ...instantNavElements(),
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    await act(async () => {
+      for (let i = 0; i < PREFETCH_LIMIT + 1; i += 1) {
+        capture.router!.prefetch(`/p${i}`, { mode: 'once' });
+      }
+      await flush();
+    });
+    expect(prefetchRsc).toHaveBeenCalledTimes(PREFETCH_LIMIT + 1);
+
+    await act(async () => {
+      // /p0 was evicted by the overflowing prefetches above
+      capture.router!.prefetch('/p0', { mode: 'once' });
+      await flush();
+    });
+    expect(prefetchRsc).toHaveBeenCalledTimes(PREFETCH_LIMIT + 2);
+
+    view.unmount();
+  });
+
+  test('mode once retries after a failed prefetch', async () => {
+    vi.mocked(prefetchRsc)
+      .mockImplementationOnce(() => Promise.reject(new Error('network')))
+      .mockReturnValueOnce(
+        resolvedThenable({ [ROUTE_ID]: ['/next', ''], [IS_STATIC_ID]: false }),
+      );
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      ...instantNavElements(),
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    await act(async () => {
+      capture.router!.prefetch('/next', { mode: 'once' });
+      await flush();
+    });
+    await act(async () => {
+      capture.router!.prefetch('/next?q=b', { mode: 'once' });
+      await flush();
+    });
+
+    expect(prefetchRsc).toHaveBeenCalledTimes(2);
+
+    view.unmount();
+  });
+
+  test('prefetch honors a per-call ttl', async () => {
+    vi.mocked(prefetchRsc).mockReturnValue(
+      resolvedThenable({ [ROUTE_ID]: ['/next', ''], [IS_STATIC_ID]: false }),
+    );
+    const now = Date.now();
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    const elements = {
+      ...instantNavElements(),
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    await act(async () => {
+      capture.router!.prefetch('/next', { ttl: 100 });
+      await flush();
+    });
+    await act(async () => {
+      // within the ttl: deduped
+      capture.router!.prefetch('/next', { ttl: 100 });
+      await flush();
+    });
+    expect(prefetchRsc).toHaveBeenCalledTimes(1);
+
+    dateNow.mockReturnValue(now + 200);
+    await act(async () => {
+      // after the ttl: fetched again
+      capture.router!.prefetch('/next', { ttl: 100 });
+      await flush();
+    });
+    expect(prefetchRsc).toHaveBeenCalledTimes(2);
+
+    dateNow.mockRestore();
+    view.unmount();
+  });
+
+  test('instant nav serves stored statics on a first visit', async () => {
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(async () => ({
+      [ROUTE_ID]: ['/fresh', ''],
+      [IS_STATIC_ID]: false,
+    }));
+    vi.mocked(useRefetch).mockReturnValue(refetch);
+
+    const freshSlotId = unstable_getRouteSlotId('/fresh');
+    const shell = {
+      [freshSlotId]: <div>fresh-shell</div>,
+      [`${ETAG_ID_PREFIX}${freshSlotId}`]: IMMUTABLE_ETAG,
+      [ROUTE_ID]: ['/fresh', ''],
+      [IS_STATIC_ID]: false,
+    };
+    vi.mocked(prefetchRsc).mockReturnValue(resolvedThenable(shell));
+    const now = Date.now();
+    const dateNow = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+    const capture = { router: null as RouterApi | null };
+    const Probe = makeProbe(capture);
+    // /fresh has no static etag in the live elements, so the instant gate
+    // can only pass through the store
+    const elements = {
+      [unstable_getRouteSlotId('/start')]: <Probe />,
+      [freshSlotId]: <div>fresh-live</div>,
+      [ROUTE_ID]: ['/start', ''],
+      [IS_STATIC_ID]: false,
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/start', query: '', hash: '' } },
+      elements,
+    );
+    if (!capture.router) {
+      throw new Error('router not initialized');
+    }
+
+    await act(async () => {
+      capture.router!.prefetch('/fresh', { ttl: 100 });
+      await flush();
+    });
+    // the prefetched response expires; the learned statics do not
+    dateNow.mockReturnValue(now + 200);
+    await act(async () => {
+      await capture.router!.push('/fresh', { unstable_instant: true });
+    });
+
+    expect(refetch).toHaveBeenCalledWith(
+      unstable_encodeRoutePath('/fresh'),
+      expect.any(URLSearchParams),
+      expect.objectContaining({
+        unstable_swr: expect.objectContaining({
+          base: expect.objectContaining({
+            [freshSlotId]: expect.anything(),
+            [`${ETAG_ID_PREFIX}${freshSlotId}`]: IMMUTABLE_ETAG,
+          }),
+        }),
+      }),
+    );
+
+    dateNow.mockRestore();
+    view.unmount();
+  });
+
   test('popstate honors route interceptor return false', async () => {
     const capture = { router: null as RouterApi | null };
     const Probe = makeProbe(capture);
@@ -1413,7 +2811,7 @@ describe('Router integration', () => {
     expect(getRefetchMock()).toHaveBeenCalledWith(
       unstable_encodeRoutePath('/intercepted'),
       expect.any(URLSearchParams),
-      expect.any(Function),
+      expect.anything(),
     );
     expect(capture.router?.path).toBe('/intercepted');
     expect(capture.router?.query).toBe('from=interceptor');
@@ -1575,38 +2973,20 @@ describe('Router integration', () => {
     }
   });
 
-  test('changeRoute refetch injects skip header', async () => {
+  // NOTE: etags carry/replay moved into the minimal layer; it is now
+  // covered by tests/minimal-etags.test.tsx. The router only triggers the
+  // refetch on navigation, which this test pins.
+  test('changeRoute refetches on navigation to a dynamic route', async () => {
     const capture = { router: null as RouterApi | null };
     const Probe = makeProbe(capture);
-    const fetchSpy = vi.fn<typeof fetch>(
-      async () => new Response(null, { status: 200 }),
-    );
-    const fetchMock = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementation(fetchSpy as typeof fetch);
-    const refetch = vi.fn(
-      async (_rscPath, _rscParams, enhanceFetchRscStore) => {
-        const fetchRscStore = (
-          enhanceFetchRscStore
-            ? enhanceFetchRscStore({} as RouterFetchRscStore)
-            : {}
-        ) as RouterFetchRscStore;
-        const fetchFn = fetchRscStore.f || fetch;
-        await fetchFn('http://localhost/rsc', {});
-        return {};
-      },
-    );
-    vi.mocked(useRefetch).mockReturnValue(
-      refetch as ReturnType<typeof useRefetch>,
-    );
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(async () => ({}));
+    vi.mocked(useRefetch).mockReturnValue(refetch);
 
     const elements = {
       [unstable_getRouteSlotId('/start')]: <Probe />,
       [unstable_getRouteSlotId('/next')]: <Probe />,
       [ROUTE_ID]: ['/start', ''],
       [IS_STATIC_ID]: false,
-      foo: true,
-      bar: true,
     };
 
     const view = await renderRouter(
@@ -1622,20 +3002,11 @@ describe('Router integration', () => {
       await act(async () => {
         await capture.router!.push('/next');
       });
-      const requestInit = fetchSpy.mock.calls[0]?.[1] as
-        | RequestInit
-        | undefined;
-      const headers = (requestInit?.headers ?? {}) as Record<string, string>;
-      expect(headers).toBeDefined();
-      expect(headers[SKIP_HEADER]).toBeTypeOf('string');
-      const skipped = JSON.parse(headers[SKIP_HEADER]! as string) as string[];
-      expect(skipped).toContain('foo');
-      expect(skipped).toContain('bar');
+      expect(refetch).toHaveBeenCalled();
       expect(capture.router.path).toBe('/next');
       expect(capture.router.query).toBe('');
     } finally {
       view.unmount();
-      fetchMock.mockRestore();
     }
   });
 
@@ -1665,14 +3036,15 @@ describe('Router integration', () => {
       .spyOn(globalThis, 'fetch')
       .mockImplementation(fetchSpy as typeof fetch);
     const refetch = vi.fn(
-      async (_rscPath, _rscParams, enhanceFetchRscStore) => {
-        const fetchRscStore = (
-          enhanceFetchRscStore
-            ? enhanceFetchRscStore({} as RouterFetchRscStore)
-            : {}
-        ) as RouterFetchRscStore;
-        const fetchFn = fetchRscStore.f || fetch;
-        await fetchFn('http://localhost/rsc', {});
+      async (
+        _rscPath: string,
+        _rscParams?: unknown,
+        options?: { signal?: AbortSignal },
+      ) => {
+        await fetch(
+          'http://localhost/rsc',
+          options?.signal ? { signal: options.signal } : {},
+        );
         return {};
       },
     );
@@ -1819,7 +3191,7 @@ describe('Router integration', () => {
     expect(getRefetchMock()).toHaveBeenCalledWith(
       unstable_encodeRoutePath('/404'),
       expect.any(URLSearchParams),
-      expect.any(Function),
+      expect.anything(),
     );
     expect(capture.router?.path).toBe('/404');
 
@@ -1855,7 +3227,7 @@ describe('Router integration', () => {
       expect(getRefetchMock()).toHaveBeenCalledWith(
         unstable_encodeRoutePath('/404'),
         expect.any(URLSearchParams),
-        expect.any(Function),
+        expect.anything(),
       );
       expect(capture.router?.path).toBe('/404');
 
@@ -1896,7 +3268,7 @@ describe('Router integration', () => {
     expect(getRefetchMock()).toHaveBeenCalledWith(
       unstable_encodeRoutePath('/target'),
       expect.any(URLSearchParams),
-      expect.any(Function),
+      expect.anything(),
     );
     expect(capture.router?.path).toBe('/target');
     expect(capture.router?.query).toBe('ok=1');
@@ -1977,11 +3349,184 @@ describe('Router integration', () => {
       expect(getRefetchMock()).toHaveBeenCalledWith(
         unstable_encodeRoutePath('/target'),
         expect.any(URLSearchParams),
-        expect.any(Function),
+        expect.anything(),
       );
     } finally {
       view.unmount();
       replaceLocationSpy.mockRestore();
+    }
+  });
+
+  test('useNavigationStatus pending stays until the new route client async resolves', async () => {
+    // The next route's data resolves immediately, but a client component in it
+    // suspends with no data fetch. Pending must persist until that resolves,
+    // proving it tracks the navigation transition, not just data loading.
+    const clientDelay = createDeferred<void>();
+    const ClientSuspends = () => {
+      use(clientDelay.promise);
+      return <h1>Page 2</h1>;
+    };
+    const PendingProbe = () => {
+      const { pending } = useNavigationStatus();
+      return pending ? (
+        <div data-testid="pending">Pending</div>
+      ) : (
+        <div data-testid="not-pending">Idle</div>
+      );
+    };
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(async () => ({
+      [ROUTE_ID]: ['/two', ''],
+      [IS_STATIC_ID]: false,
+    }));
+    vi.mocked(useRefetch).mockReturnValue(refetch);
+    window.history.replaceState({}, '', '/one');
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/one', query: '', hash: '' } },
+      {
+        [unstable_getRouteSlotId('/one')]: (
+          <>
+            <h1>Page 1</h1>
+            <Link to="/two">
+              Go to two
+              <PendingProbe />
+            </Link>
+          </>
+        ),
+        [unstable_getRouteSlotId('/two')]: <ClientSuspends />,
+        [ROUTE_ID]: ['/one', ''],
+        [IS_STATIC_ID]: false,
+      },
+    );
+
+    try {
+      const has = (testid: string) =>
+        view.container.querySelector(`[data-testid="${testid}"]`) !== null;
+
+      expect(has('not-pending')).toBe(true);
+      expect(has('pending')).toBe(false);
+
+      const link = Array.from(view.container.querySelectorAll('a')).find(
+        (anchor) => anchor.textContent?.includes('Go to two'),
+      ) as HTMLAnchorElement | undefined;
+      if (!link) {
+        throw new Error('expected link');
+      }
+      await act(async () => {
+        link.dispatchEvent(
+          new MouseEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+          }),
+        );
+      });
+      await flush();
+
+      // Data is ready, but the client component is still suspended.
+      expect(refetch).toHaveBeenCalledTimes(1);
+      expect(has('pending')).toBe(true);
+      expect(has('not-pending')).toBe(false);
+      expect(view.container.textContent).not.toContain('Page 2');
+
+      // Resolve the client-only async; the transition settles and commits the
+      // new page (the old page, with its Link and indicators, unmounts).
+      await act(async () => {
+        clientDelay.resolve();
+        await flush();
+      });
+
+      expect(has('pending')).toBe(false);
+      expect(view.container.textContent).toContain('Page 2');
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test('useNavigationStatus stays idle when the Link uses unstable_startTransition', async () => {
+    // A custom unstable_startTransition replaces React's useTransition, so
+    // isPending never flips and the hook reports { pending: false } for that
+    // link even mid-navigation. This locks the documented limitation.
+    const navigation = createDeferred<Record<string, unknown>>();
+    const refetch = vi.fn<ReturnType<typeof useRefetch>>(
+      () => navigation.promise,
+    );
+    vi.mocked(useRefetch).mockReturnValue(refetch);
+    window.history.replaceState({}, '', '/one');
+
+    const PendingProbe = () => {
+      const { pending } = useNavigationStatus();
+      return pending ? (
+        <div data-testid="pending">Pending</div>
+      ) : (
+        <div data-testid="not-pending">Idle</div>
+      );
+    };
+
+    const view = await renderRouter(
+      { initialRoute: { path: '/one', query: '', hash: '' } },
+      {
+        [unstable_getRouteSlotId('/one')]: (
+          <>
+            <h1>Page 1</h1>
+            <Link
+              to="/two"
+              unstable_startTransition={(fn) => {
+                void fn();
+              }}
+            >
+              Go to two
+              <PendingProbe />
+            </Link>
+          </>
+        ),
+        [unstable_getRouteSlotId('/two')]: <h1>Page 2</h1>,
+        [ROUTE_ID]: ['/one', ''],
+        [IS_STATIC_ID]: false,
+      },
+    );
+
+    try {
+      const has = (testid: string) =>
+        view.container.querySelector(`[data-testid="${testid}"]`) !== null;
+
+      expect(has('not-pending')).toBe(true);
+
+      const link = Array.from(view.container.querySelectorAll('a')).find(
+        (anchor) => anchor.textContent?.includes('Go to two'),
+      ) as HTMLAnchorElement | undefined;
+      if (!link) {
+        throw new Error('expected link');
+      }
+      await act(async () => {
+        link.dispatchEvent(
+          new MouseEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            button: 0,
+          }),
+        );
+      });
+      await flush();
+
+      // Navigation is in flight (refetch not resolved), but the custom
+      // transition bypassed useTransition, so pending never flipped.
+      expect(refetch).toHaveBeenCalledTimes(1);
+      expect(has('pending')).toBe(false);
+      expect(has('not-pending')).toBe(true);
+      expect(view.container.textContent).toContain('Page 1');
+
+      await act(async () => {
+        navigation.resolve({
+          [ROUTE_ID]: ['/two', ''],
+          [IS_STATIC_ID]: false,
+        });
+        await flush();
+      });
+
+      expect(view.container.textContent).toContain('Page 2');
+    } finally {
+      view.unmount();
     }
   });
 });
@@ -2007,7 +3552,6 @@ describe('INTERNAL_ServerRouter', () => {
       <INTERNAL_ServerRoot elementsPromise={elementsPromise}>
         <INTERNAL_ServerRouter
           route={{ path: '/server', query: '', hash: '' }}
-          httpstatus={200}
         />
       </INTERNAL_ServerRoot>,
     );

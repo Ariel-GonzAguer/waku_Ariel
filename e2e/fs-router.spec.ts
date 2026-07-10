@@ -34,10 +34,46 @@ test.describe('fs-router', () => {
   test('foo', async ({ page }) => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/foo']", { noWaitAfter: true });
+    await page.locator("a[href='/foo']").click({ noWaitAfter: true });
     await waitForSelectorText(page, 'h2', 'Foo');
 
     await page.goto(`http://localhost:${port}/foo`);
+    await expect(page.getByRole('heading', { name: 'Foo' })).toBeVisible();
+  });
+
+  test('reloads on build id mismatch', async ({ page }) => {
+    let navigations = 0;
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame()) {
+        navigations++;
+      }
+    });
+    await page.goto(`http://localhost:${port}`);
+    await waitForHydration(page);
+
+    const html = await page.content();
+    const buildId = html.match(/\\"_buildId\\":\\"([^\\]+)\\"/)?.[1] ?? '';
+    expect(buildId.length).toBeGreaterThan(0);
+
+    await page.route('**/RSC/**', async (route) => {
+      const response = await route.fetch();
+      const body = await response.text();
+      await route.fulfill({
+        status: response.status(),
+        headers: response.headers(),
+        body: body.replaceAll(buildId, 'tampered'),
+      });
+    });
+
+    await page.locator("a[href='/foo']").click();
+    await expect
+      .poll(() => navigations, { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(2);
+    await expect(page).toHaveURL(`http://localhost:${port}/foo`);
+  });
+
+  test('foo with trailing slash', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/foo/`);
     await expect(page.getByRole('heading', { name: 'Foo' })).toBeVisible();
   });
 
@@ -53,6 +89,95 @@ test.describe('fs-router', () => {
     await page.goto(`http://localhost:${port}/nested/baz`);
     await expect(
       page.getByRole('heading', { name: 'Nested Layout' }),
+    ).toBeVisible();
+  });
+
+  test('nested/baz with trailing slash', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/nested/baz/`);
+    await expect(
+      page.getByRole('heading', { name: 'Nested Layout' }),
+    ).toBeVisible();
+  });
+
+  test('search params (fs-router getConfig codec, typegen)', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/search?q=hi&page=2`);
+    await waitForHydration(page);
+    // props.search parsed on the server by the route's getConfig codec
+    await expect(page.getByTestId('server-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+    // useSearch resolves the same codec on the client (provider in _layout)
+    await expect(page.getByTestId('client-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+    // setSearch serializes with the codec and navigates
+    await page.getByTestId('next-page').click();
+    await expect(page).toHaveURL(/[?&]page=3(&|$)/);
+    await expect(page.getByTestId('client-search')).toHaveText(
+      '{"q":"hi","page":3}',
+    );
+    await expect(page.getByTestId('server-search')).toHaveText(
+      '{"q":"hi","page":3}',
+    );
+  });
+
+  test('search params (grouped route, normalized path keys)', async ({
+    page,
+  }) => {
+    // a route inside a (group) is keyed by its groupless path everywhere; the
+    // client useSearch must resolve via the same normalized key in the
+    // route -> codec id map (the codec is shared with /search by id)
+    await page.goto(`http://localhost:${port}/grouped-search?q=hi&page=2`);
+    await waitForHydration(page);
+    await expect(page.getByTestId('grouped-server-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+    await expect(page.getByTestId('grouped-client-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+  });
+
+  test('search params (Zod-backed codec via typegen)', async ({ page }) => {
+    // the codec is attached via getConfig and typed via generated pages.gen.ts;
+    // no hand-written `declare module` augmentation is needed
+    await page.goto(`http://localhost:${port}/zod-search?q=hi&page=2`);
+    await waitForHydration(page);
+    await expect(page.getByTestId('zod-server-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+    await expect(page.getByTestId('zod-client-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+  });
+
+  test('search params (Zod codec rejects an invalid query with 400)', async () => {
+    const res = await fetch(`http://localhost:${port}/zod-search?page=0`);
+    expect(res.status).toBe(400);
+  });
+
+  test('search params (nuqs-backed codec via typegen)', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/nuqs-search?q=hi&page=2`);
+    await waitForHydration(page);
+    await expect(page.getByTestId('nuqs-server-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+    await expect(page.getByTestId('nuqs-client-search')).toHaveText(
+      '{"q":"hi","page":2}',
+    );
+  });
+
+  test('search params (nuqs codec rejects an invalid query with 400)', async () => {
+    // the codec loads with { strict: true }, so a bad value throws -> 400
+    const res = await fetch(`http://localhost:${port}/nuqs-search?page=abc`);
+    expect(res.status).toBe(400);
+  });
+
+  test('static-nested encoded path with trailing slash', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/static-nested/encoded%20path/`);
+    await expect(
+      page.getByRole('heading', { name: 'Nested / encoded%20path' }),
     ).toBeVisible();
   });
 
@@ -85,6 +210,12 @@ test.describe('fs-router', () => {
     expect(await res.text()).toBe('Hello from API!');
   });
 
+  test('api hi with trailing slash', async () => {
+    const res = await fetch(`http://localhost:${port}/hi/`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('Hello from API!');
+  });
+
   test('api hi.txt', async () => {
     const res = await fetch(`http://localhost:${port}/hi.txt`);
     expect(res.status).toBe(200);
@@ -99,6 +230,15 @@ test.describe('fs-router', () => {
 
   test('api hi with POST', async () => {
     const res = await fetch(`http://localhost:${port}/hi`, {
+      method: 'POST',
+      body: 'from the test!',
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('POST Hello from API! from the test!');
+  });
+
+  test('api hi with POST and trailing slash', async () => {
+    const res = await fetch(`http://localhost:${port}/hi/`, {
       method: 'POST',
       body: 'from the test!',
     });
@@ -139,11 +279,11 @@ test.describe('fs-router', () => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
     await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
-    await page.click("a[href='/foo']", {
+    await page.locator("a[href='/foo']").click({
       button: 'right',
     });
     await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
-    await page.click("a[href='/foo']", {
+    await page.locator("a[href='/foo']").click({
       modifiers: ['ControlOrMeta'],
     });
     await expect(page.getByRole('heading', { name: 'Home' })).toBeVisible();
@@ -152,7 +292,7 @@ test.describe('fs-router', () => {
   test('encoded path - space - dynamic', async ({ page }) => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/nested/encoded%20path']");
+    await page.locator("a[href='/nested/encoded%20path']").click();
     await expect(
       page.getByRole('heading', { name: 'Nested / encoded%20path' }),
     ).toBeVisible();
@@ -165,7 +305,7 @@ test.describe('fs-router', () => {
   test('encoded path - space - static', async ({ page }) => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/static-nested/encoded%20path']");
+    await page.locator("a[href='/static-nested/encoded%20path']").click();
     await expect(
       page.getByRole('heading', { name: 'Nested / encoded%20path' }),
     ).toBeVisible();
@@ -178,7 +318,9 @@ test.describe('fs-router', () => {
   test('encoded path - unicode - dynamic', async ({ page }) => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/nested/encoded%E6%B8%AC%E8%A9%A6path']");
+    await page
+      .locator("a[href='/nested/encoded%E6%B8%AC%E8%A9%A6path']")
+      .click();
     await expect(
       page.getByRole('heading', {
         name: 'Nested / encoded%E6%B8%AC%E8%A9%A6path',
@@ -195,7 +337,9 @@ test.describe('fs-router', () => {
   test('encoded path - unicode - static', async ({ page }) => {
     await page.goto(`http://localhost:${port}`);
     await waitForHydration(page);
-    await page.click("a[href='/static-nested/encoded%E6%B8%AC%E8%A9%A6path']");
+    await page
+      .locator("a[href='/static-nested/encoded%E6%B8%AC%E8%A9%A6path']")
+      .click();
     await expect(
       page.getByRole('heading', {
         name: 'Nested / encoded%E6%B8%AC%E8%A9%A6path',
@@ -229,7 +373,64 @@ test.describe('fs-router', () => {
     await waitForHydration(page);
     const sliceText = await page.getByTestId('slice001').textContent();
     expect(sliceText?.startsWith('Slice 001')).toBeTruthy();
-    await expect(page.getByTestId('slice002')).toHaveText('Slice 002');
+    await expect(page.getByTestId('slice002')).toHaveText(
+      'Slice 002: Hello from page with slices',
+    );
+  });
+
+  test('slug slices', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/page-with-slices`);
+    await waitForHydration(page);
+    await expect(page.getByTestId('dynamic-slice')).toHaveText(
+      'Dynamic Slice: test123',
+    );
+  });
+
+  test('static slug slice is served from build-time cache', async ({
+    page,
+    mode,
+  }) => {
+    test.skip(mode !== 'PRD');
+    // `_slices/cache-time/[id].tsx` is a static slug slice with
+    // `staticPaths: ['foo']`. With build-time pre-rendering its
+    // `Date.now()` is baked at build (before this test started), so
+    // it must be older than `curr`. Without it, the slice would
+    // render on the first PRD request — after `curr`. The route is
+    // dedicated so this test is the first request to that slice.
+    const curr = Date.now();
+    await page.goto(`http://localhost:${port}/cache-time`);
+    await waitForHydration(page);
+    const text = (await page
+      .getByTestId('cache-time-foo')
+      .textContent()) as string;
+    const time = Number(text.split(':')[1]);
+    expect(time).toBeLessThan(curr);
+  });
+
+  test('static slug slice renders on the page', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/page-with-slices`);
+    await waitForHydration(page);
+    await expect(page.getByTestId('preset-slice')).toHaveText(
+      'Preset Slice: foo',
+    );
+  });
+
+  test('static layout inside a dynamic-path route is served from build-time cache', async ({
+    page,
+    mode,
+  }) => {
+    test.skip(mode !== 'PRD');
+    // `/cache-check/[name]` is a dynamic-path route whose layout is
+    // static and renders `Date.now()`. With build-time caching the
+    // value was baked at build (before this test even started), so
+    // it must be older than `curr`. Without it, the layout would
+    // render at runtime on this first request, after `curr`.
+    const curr = Date.now();
+    await page.goto(`http://localhost:${port}/cache-check/foo`);
+    const rendered = Number(
+      (await page.getByTestId('cache-check-time').textContent()) ?? '',
+    );
+    expect(rendered).toBeLessThan(curr);
   });
 
   test('segment route in group route', async ({ page }) => {
@@ -289,16 +490,41 @@ test.describe('fs-router', () => {
       'color',
       'rgb(255, 0, 0)', // red
     );
-    await page.click("a[href='/css-split/page2']");
+    await page.locator("a[href='/css-split/page2']").click();
     await expect(page.getByText('css-split / page2 / index')).toHaveCSS(
       'color',
       'rgb(0, 0, 255)', // blue
     );
-    await page.click("a[href='/css-split/page1']");
+    await page.locator("a[href='/css-split/page1']").click();
     await expect(page.getByText('css-split / page1 / index')).toHaveCSS(
       'color',
       'rgb(0, 0, 255)', // blue
     );
+  });
+
+  test('prefixed dynamic segment @[username]', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/@alice`);
+    await expect(
+      page.getByRole('heading', { name: 'Profile / alice' }),
+    ).toBeVisible();
+  });
+
+  test('prefixed dynamic segment @[username] with different value', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/@bob`);
+    await expect(
+      page.getByRole('heading', { name: 'Profile / bob' }),
+    ).toBeVisible();
+  });
+
+  test('static @foo takes priority over dynamic @[username]', async ({
+    page,
+  }) => {
+    await page.goto(`http://localhost:${port}/@foo`);
+    await expect(
+      page.getByRole('heading', { name: 'Static Foo' }),
+    ).toBeVisible();
   });
 
   test('subroute', async ({ page }) => {

@@ -9,16 +9,16 @@
     "start": "waku start"
   },
   "dependencies": {
-    "@ai-sdk/rsc": "^2.0.86",
-    "ai": "^6.0.86",
-    "react": "~19.2.4",
-    "react-dom": "~19.2.4",
-    "react-server-dom-webpack": "~19.2.4",
+    "@ai-sdk/rsc": "^3.0.3",
+    "ai": "^7.0.3",
+    "react": "~19.2.6",
+    "react-dom": "~19.2.6",
+    "react-server-dom-webpack": "~19.2.6",
     "waku": "latest"
   },
   "devDependencies": {
-    "@types/react": "^19.2.14",
+    "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
-    "typescript": "^5.9.3"
+    "typescript": "^6.0.3"
   }
 }

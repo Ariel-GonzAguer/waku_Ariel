@@ -27,30 +27,30 @@ export const FETCH_ERROR_MESSAGES = {
   webkit: 'Load failed',
 };
 
-const EXEC_TIMEOUT_MS = process.env.CI ? 60_000 : undefined;
+const EXEC_TIMEOUT_MS = process.env.CI ? 120_000 : undefined;
 
 export type TestOptions = {
   mode: 'DEV' | 'PRD';
   page: Page;
 };
 
-export const getAvailablePort = async (): Promise<number> =>
-  new Promise((resolve, reject) => {
+export const getAvailablePort = async (): Promise<number> => {
+  // Start above 10080 to avoid browser-unsafe ports (e.g. 6665-6669, 10080)
+  // that Chromium/Firefox refuse to connect to with ERR_UNSAFE_PORT.
+  const MIN_PORT = 10100;
+  const MAX_PORT = 60000;
+  const port = MIN_PORT + Math.floor(Math.random() * (MAX_PORT - MIN_PORT));
+  return new Promise((resolve) => {
     const server = createServer();
     server.unref();
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      if (!address || typeof address === 'string') {
-        server.close(() => {
-          reject(new Error('Failed to acquire a free port'));
-        });
-        return;
-      }
-      const { port } = address;
+    server.on('error', () => {
+      server.close(() => resolve(getAvailablePort()));
+    });
+    server.listen(port, () => {
       server.close(() => resolve(port));
     });
   });
+};
 
 const PORT_WAIT_TIMEOUT_MS = 30_000;
 
@@ -105,7 +105,8 @@ export const ignoreErrors: RegExp[] = [
   /ExperimentalWarning: Custom ESM Loaders is an experimental feature and might change at any time/,
   /npm warn Unknown env config "verify-deps-before-run"\. This will stop working in the next major version of npm\./,
   /^(Error during rendering: )?Error: Unexpected error\s+at ThrowsComponent/,
-  /^(Error during rendering: )?Error: Something unexpected happened\s+at ErrorRender/,
+  /^(Error during rendering: )?Error: Intentional render error\s+at ErrorRender/,
+  /^Error: Input is required\b/,
   /^(Error during rendering: )?Error: 401 Unauthorized\s+at CheckIfAccessDenied/,
   /^(Error during rendering: )?Error: Not Found\s+at SyncPage/,
   /^(Error during rendering: )?Error: Not Found\s+at AsyncPage/,
@@ -160,21 +161,29 @@ export const test = basicTest.extend<
   },
 });
 
-export const prepareNormalSetup = (fixtureName: string) => {
+export const prepareNormalSetup = (
+  fixtureName: string,
+  { fixtureDir: fixtureDirOverride }: { fixtureDir?: string } = {},
+) => {
   const waku = fileURLToPath(
     new URL('../packages/waku/dist/cli.js', import.meta.url),
   );
-  const fixtureDir = fileURLToPath(
-    new URL('./fixtures/' + fixtureName, import.meta.url),
-  );
+  const fixtureDir =
+    fixtureDirOverride ??
+    fileURLToPath(new URL('./fixtures/' + fixtureName, import.meta.url));
   let built = false;
+  let buildResult: { stdout: string; stderr: string } | undefined;
   const startApp = async (
     mode: 'DEV' | 'PRD' | 'STATIC',
-    options?: { cmd?: string | undefined },
+    options?: {
+      cmd?: string | undefined;
+      portFlag?: string | undefined;
+      onServerOutput?: (data: string) => void;
+    },
   ) => {
     if (mode !== 'DEV' && !built) {
       rmSync(`${fixtureDir}/dist`, { recursive: true, force: true });
-      await execAsync(`node ${waku} build`, { cwd: fixtureDir });
+      buildResult = await execAsync(`node ${waku} build`, { cwd: fixtureDir });
       built = true;
     }
     let cmd: string;
@@ -192,15 +201,20 @@ export const prepareNormalSetup = (fixtureName: string) => {
     if (options?.cmd) {
       cmd = options.cmd;
     }
+    const portFlag = options?.portFlag ?? '-p';
     const port = await getAvailablePort();
-    // Assuming all commands support -p for port
-    const cp = runShell(`${cmd} -p ${port}`, fixtureDir);
+    const cp = runShell(`${cmd} ${portFlag} ${port}`, fixtureDir);
     debugChildProcess(cp, fileURLToPath(import.meta.url));
+    if (options?.onServerOutput) {
+      const callback = options.onServerOutput;
+      cp.stdout?.on('data', (data) => callback(data.toString()));
+      cp.stderr?.on('data', (data) => callback(data.toString()));
+    }
     await waitForPortReady(port);
     const stopApp = async () => {
       await terminate(cp);
     };
-    return { port, stopApp, fixtureDir };
+    return { port, stopApp, fixtureDir, buildResult };
   };
   return startApp;
 };

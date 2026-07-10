@@ -6,9 +6,9 @@ description: The low-level routing API.
 
 ## Routing (low-level API)
 
-The entry point for programmatic routing in Waku projects is `./src/waku.server.tsx`. Export the `createPages` function to create your layouts and pages.
+The entry point for programmatic routing in Waku projects is `./src/waku.server.tsx`. In that file, call `createPages(...)` and pass the result to an adapter.
 
-`createLayout`, `createPage`, `createRoot`, and `createSlice` accept a configuration object to specify the route path, React component, and render method. Waku currently supports two options: `'static'` for static prerendering (SSG) or `'dynamic'` for server-side rendering (SSR).
+`createPage`, `createLayout`, `createRoot`, `createSlice`, and `createApi` register programmatic routes and renderable entries. Pages, layouts, roots, and slices specify a React component and render method. APIs specify HTTP handlers. Waku currently supports two render options: `'static'` for static prerendering (SSG) or `'dynamic'` for server-side rendering (SSR).
 
 For example, you can statically prerender a global header and footer in the root layout at build time, but dynamically render the rest of a home page at request time for personalized user experiences.
 
@@ -23,7 +23,7 @@ import { Root } from './components/root';
 import { Slice } from './components/slice';
 
 const pages = createPages(
-  async ({ createPage, createLayout, createRoot, createSlice }) => [
+  async ({ createPage, createLayout, createRoot, createSlice, createApi }) => [
     // Create root component
     // not required, but supported for customizing
     // `<html>`, `<head>`, and `<body>` tags
@@ -51,6 +51,14 @@ const pages = createPages(
       render: 'static',
       component: Slice,
       id: 'slice-1',
+    }),
+
+    // Create API endpoint
+    createApi({
+      render: 'static',
+      path: '/health',
+      method: 'GET',
+      handler: async () => new Response('OK'),
     }),
   ],
 );
@@ -95,7 +103,7 @@ export default adapter(pages);
 
 Pages can also render a segment route (e.g., `/blog/[slug]`). The rendered React component automatically receives a prop named by the segment (e.g, `slug`) with the value of the rendered segment (e.g., `'introducing-waku'`). If statically prerendering a segment route at build time, a `staticPaths` array must also be provided.
 
-**Note:** Slugs will be sanitized to replace spaces with `-`.
+**Note:** When using `staticPaths`, spaces in slug values are sanitized to `-`.
 
 ```tsx
 // ./src/waku.server.tsx
@@ -229,6 +237,48 @@ const pages = createPages(async ({ createPage }) => [
 export default adapter(pages);
 ```
 
+### Advanced page options
+
+#### Disabling SSR
+
+`unstable_disableSSR` disables document SSR for a page. Runtime document requests return Waku's fallback HTML shell, and build output uses fallback HTML for that route. The RSC payload is still available to the client router.
+
+```tsx
+// ./src/waku.server.tsx
+import { createPages } from 'waku';
+import adapter from 'waku/adapters/default';
+
+import { AppPage } from './templates/app-page';
+
+const pages = createPages(async ({ createPage }) => [
+  createPage({
+    render: 'static',
+    path: '/app',
+    component: AppPage,
+    unstable_disableSSR: true,
+  }),
+]);
+
+export default adapter(pages);
+```
+
+This option is unstable and may change.
+
+#### Exact paths
+
+`exactPath: true` treats the path string literally. Slug and wildcard tokens such as `[slug]` or `[...path]` are matched as literal path segments instead of dynamic route patterns.
+
+```tsx
+createPage({
+  render: 'static',
+  path: '/legacy/[literal]',
+  exactPath: true,
+  component: LegacyPage,
+});
+```
+
+This is primarily intended for custom router integrations.
+
 ### Router paths type safety
 
 Waku provides inference for the router paths when created pages are returned from the callback passed into `createPages`. The following example shows how to setup router paths type safety.
@@ -357,7 +407,6 @@ import adapter from 'waku/adapters/default';
 import { BlogLayout } from './templates/blog-layout';
 
 const pages = createPages(async ({ createLayout }) => [
-  // Add a sidebar to the blog index and blog article pages
   createLayout({
     render: 'static',
     path: '/blog',
@@ -413,8 +462,9 @@ For the client, the entry point file is `./src/waku.client.tsx`.
 The default client entry file content is the following.
 
 ```tsx
-import { Component, StrictMode } from 'react';
+import { StrictMode } from 'react';
 import { createRoot, hydrateRoot } from 'react-dom/client';
+import { unstable_defaultRootOptions as defaultRootOptions } from 'waku/client';
 import { Router } from 'waku/router/client';
 
 const rootElement = (
@@ -424,13 +474,73 @@ const rootElement = (
 );
 
 if (globalThis.__WAKU_HYDRATE__) {
-  hydrateRoot(document, rootElement);
+  hydrateRoot(document, rootElement, defaultRootOptions);
 } else {
-  createRoot(document).render(rootElement);
+  createRoot(document, defaultRootOptions).render(rootElement);
 }
 ```
 
 You can omit `./src/waku.client.tsx` unless you need to modify it.
+
+### APIs
+
+APIs are created with `createApi` inside `createPages`. Unlike file-system API routes, programmatic API paths are used as written.
+
+Static APIs support `GET` handlers and can be emitted at build time:
+
+```tsx
+// ./src/waku.server.tsx
+import { createPages } from 'waku';
+import adapter from 'waku/adapters/default';
+
+const pages = createPages(async ({ createApi }) => [
+  createApi({
+    render: 'static',
+    path: '/rss.xml',
+    method: 'GET',
+    handler: async () => {
+      return new Response('<rss />', {
+        headers: { 'Content-Type': 'application/rss+xml' },
+      });
+    },
+  }),
+]);
+
+export default adapter(pages);
+```
+
+Dynamic APIs use a `handlers` object. Named methods take precedence over `all`.
+
+```tsx
+const pages = createPages(async ({ createApi }) => [
+  createApi({
+    render: 'dynamic',
+    path: '/api/users/[id]',
+    handlers: {
+      GET: async (_req, { params }) => {
+        return Response.json({ id: params.id });
+      },
+      all: async () => new Response('Method not allowed', { status: 405 }),
+    },
+  }),
+]);
+```
+
+Static APIs with dynamic segments can use `staticPaths`, similar to static pages:
+
+```tsx
+createApi({
+  render: 'static',
+  path: '/feeds/[category]',
+  method: 'GET',
+  staticPaths: ['news', 'docs'],
+  handler: async (_req, { params }) => {
+    return new Response(`Feed for ${params.category}`);
+  },
+});
+```
+
+Wildcard API params are passed as `string[]`, and named segment params are passed as `string`.
 
 ### Slices
 
@@ -580,3 +690,124 @@ export default adapter(pages);
 ```
 
 This allows you to have a `dynamic` slice component while keeping the rest of the page static.
+
+#### Slug slices
+
+Slug slices support dynamic segments in their ID, similar to dynamic route paths. This lets you create a single slice definition that handles many concrete IDs by extracting parameters from the path and passing them as props.
+
+Slug slices use `render: 'dynamic'` and are always loaded lazily, since concrete IDs are not known at build time.
+
+```tsx
+// ./src/components/tooltip-slice.tsx
+
+export const TooltipSlice = ({ id }: { id: string }) => {
+  // fetch tooltip data based on id...
+  return <p>Tooltip content for {id}</p>;
+};
+```
+
+```tsx
+// ./src/waku.server.tsx
+import { createPages } from 'waku';
+import adapter from 'waku/adapters/default';
+
+import { HomePage } from './templates/home-page';
+import { TooltipSlice } from './components/tooltip-slice';
+
+const pages = createPages(async ({ createPage, createSlice }) => [
+  createPage({
+    render: 'static',
+    path: '/',
+    component: HomePage,
+  }),
+
+  createSlice({
+    render: 'dynamic',
+    component: TooltipSlice,
+    id: 'tooltip/[id]',
+  }),
+]);
+
+export default adapter(pages);
+```
+
+```tsx
+// ./src/templates/home-page.tsx
+import { Slice } from 'waku';
+
+export const HomePage = () => {
+  return (
+    <div>
+      <Slice id="tooltip/123" lazy fallback={<p>Loading...</p>} />
+      <Slice id="tooltip/456" lazy fallback={<p>Loading...</p>} />
+    </div>
+  );
+};
+```
+
+When `<Slice id="tooltip/123" lazy />` is requested, Waku matches it against the `tooltip/[id]` pattern, extracts `{ id: "123" }`, and passes those params as props to the component.
+
+With the file-system router, slug slices work the same way as slug pages: create a file at `src/pages/_slices/tooltip/[id].tsx` and the ID pattern is derived from the file path.
+
+Multiple dynamic segments are also supported (e.g., `items/[category]/[id]`), and each extracted parameter is passed as a separate prop.
+
+### Handler interceptors
+
+A handler interceptor wraps each render, in both the request and build phases, so it runs inside the request scope where `unstable_getRequest` is available. It also wraps API route handlers. Use it to install an `AsyncLocalStorage` for the render or to set the inline-script nonce.
+
+```ts
+type HandlerInterceptor = <T>(next: () => Promise<T>) => Promise<T>;
+```
+
+Register interceptors with `createInterceptor` inside `createPages`. They compose as onion wrappers around `next`: the first registered interceptor is the outermost, so it runs first on the way in and last on the way out.
+
+```tsx
+// ./src/waku.server.tsx
+import { createPages } from 'waku';
+import adapter from 'waku/adapters/default';
+
+import { HomePage } from './templates/home-page';
+
+const pages = createPages(async ({ createPage, createInterceptor }) => {
+  createInterceptor(async (next) => {
+    console.log('render start');
+    const result = await next();
+    console.log('render end');
+    return result;
+  });
+  return [
+    createPage({
+      render: 'dynamic',
+      path: '/',
+      component: HomePage,
+    }),
+  ];
+});
+
+export default adapter(pages);
+```
+
+The `HandlerInterceptor` type is available from `waku/router/server`. The file-system router has an equivalent `src/pages/_interceptors/` convention, where modules are registered in sorted filename order (so the first becomes the outermost wrapper).
+
+See [Request Context](/guides/request-context) for seeding your own store and [Configure CSP](/guides/csp) for the nonce recipe.
+
+### Build options
+
+`createPages` accepts an optional second argument with `unstable_skipBuild`. This callback receives a route path and can skip static build output for matching static routes or APIs.
+
+```tsx
+const pages = createPages(
+  async ({ createPage }) => [
+    createPage({
+      render: 'static',
+      path: '/preview',
+      component: PreviewPage,
+    }),
+  ],
+  {
+    unstable_skipBuild: (routePath) => routePath === '/preview',
+  },
+);
+```
+
+This option only affects build output. It does not remove the route from runtime routing.

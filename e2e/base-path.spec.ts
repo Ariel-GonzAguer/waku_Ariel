@@ -44,6 +44,44 @@ test.describe(`base-path`, () => {
         text: 'hello',
       },
     });
+
+    // get trailing slash
+    const resGetTrailing = await request.get(`${baseUrl}hello/`);
+    expect(resGetTrailing.ok()).toBe(true);
+    expect(await resGetTrailing.json()).toEqual({
+      ok: true,
+      request: {
+        handler: 'GET',
+        method: 'GET',
+        pathname: '/hello/',
+      },
+    });
+
+    // post trailing slash
+    const resPostTrailing = await request.post(`${baseUrl}hello/`, {
+      data: 'hello',
+    });
+    expect(resPostTrailing.ok()).toBe(true);
+    expect(await resPostTrailing.json()).toEqual({
+      ok: true,
+      request: {
+        handler: 'POST',
+        method: 'POST',
+        pathname: '/hello/',
+        text: 'hello',
+      },
+    });
+  });
+
+  test('redirect Location carries basePath', async ({ request }) => {
+    // unstable_redirect('/static') must emit a base-prefixed Location so the
+    // browser stays within the app (the redirect is built app-relative)
+    const res = await request.get(
+      `http://localhost:${port}/custom/base/redirect`,
+      { maxRedirects: 0 },
+    );
+    expect(res.status()).toBe(307);
+    expect(res.headers()['location']).toBe('/custom/base/static');
   });
 
   test('router', async ({ page }) => {
@@ -52,8 +90,19 @@ test.describe(`base-path`, () => {
     await waitForHydration(page);
 
     // push
-    await page.getByText('dynamic-push').click();
+    await page
+      .getByRole('button', { name: 'dynamic-push', exact: true })
+      .click();
     await page.waitForURL(`${baseUrl}dynamic`);
+    await expect(
+      page.getByRole('heading', { name: 'Dynamic page' }),
+    ).toBeVisible();
+
+    // push trailing slash
+    await page.goto(baseUrl);
+    await waitForHydration(page);
+    await page.getByRole('button', { name: 'dynamic-push-trailing' }).click();
+    await page.waitForURL(`${baseUrl}dynamic/`);
     await expect(
       page.getByRole('heading', { name: 'Dynamic page' }),
     ).toBeVisible();
@@ -61,7 +110,7 @@ test.describe(`base-path`, () => {
     // replace
     await page.goto(baseUrl);
     await waitForHydration(page);
-    await page.getByText('dynamic-replace').click();
+    await page.getByRole('button', { name: 'dynamic-replace' }).click();
     await page.waitForURL(`${baseUrl}dynamic`);
     await expect(
       page.getByRole('heading', { name: 'Dynamic page' }),
@@ -112,6 +161,11 @@ async function basicTest(page: Page, baseUrl: string) {
 
   // ssr
   await page.goto(`${baseUrl}static`);
+  await expect(
+    page.getByRole('heading', { name: 'Static page' }),
+  ).toBeVisible();
+
+  await page.goto(`${baseUrl}static/`);
   await expect(
     page.getByRole('heading', { name: 'Static page' }),
   ).toBeVisible();

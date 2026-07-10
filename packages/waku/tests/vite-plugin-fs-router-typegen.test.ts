@@ -1,12 +1,30 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
+import { resolveConfig } from '../src/lib/utils/config.js';
+import { combinedPlugins } from '../src/lib/vite-plugins/combined-plugins.js';
 import {
   detectFsRouterUsage,
   generateFsRouterTypes,
   getImportModuleNames,
   toIdentifier,
 } from '../src/lib/vite-plugins/fs-router-typegen.js';
+
+// Run every typegen test under a reversed readdir order to simulate a different
+// platform's filesystem; the generated output must stay deterministic (sorted),
+// so pages.gen.ts does not churn across operating systems.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    readdir: (async (...args: Parameters<typeof actual.readdir>) => {
+      const entries = await (
+        actual.readdir as (...a: unknown[]) => Promise<unknown>
+      )(...args);
+      return Array.isArray(entries) ? entries.reverse() : entries;
+    }) as typeof actual.readdir,
+  };
+});
 
 const fixturesDir = fileURLToPath(new URL('./fixtures', import.meta.url));
 
@@ -77,6 +95,16 @@ import type { getConfig as File_OneTwoThree_2_getConfig } from './pages/one_two_
 // prettier-ignore
 import type { getConfig as File_ØnéTwoThree_getConfig } from './pages/øné_two_three';`,
     );
+    // search codecs are derived from getConfig and augmented automatically
+    expect(generated).toContain('SearchCodecsForPages');
+    expect(generated).toContain(
+      'interface SearchCodecsConfig extends SearchCodecsForPages<Page> {}',
+    );
+    // layout paths (including dynamic ones) are emitted into a Layout union
+    expect(generated).toContain('type Layout =');
+    expect(generated).toContain("| { path: '/' }");
+    expect(generated).toContain("| { path: '/[category]' }");
+    expect(generated).toContain('layouts: Layout;');
   });
 
   test('generates types when waku.server uses fsRouter (managed mode)', async () => {
@@ -119,6 +147,27 @@ import type { getConfig as File_ØnéTwoThree_getConfig } from './pages/øné_tw
     ).toMatchInlineSnapshot(`false`);
   });
 
+  test('skips built-in Waku plugin when user plugin overrides it', async () => {
+    const pluginName = 'waku:vite-plugins:build-id';
+    const plugins = combinedPlugins(
+      resolveConfig({
+        vite: {
+          plugins: [{ name: pluginName }],
+        },
+      }),
+    );
+    const flatPlugins = [plugins].flat(2);
+    expect(
+      flatPlugins.filter(
+        (plugin) =>
+          plugin &&
+          typeof plugin === 'object' &&
+          'name' in plugin &&
+          plugin.name === pluginName,
+      ),
+    ).toHaveLength(1);
+  });
+
   test('returns undefined when there are no page files to scan', async () => {
     expect(
       await generateFsRouterTypes(
@@ -138,12 +187,13 @@ import type { getConfig as File_ØnéTwoThree_getConfig } from './pages/øné_tw
 
     expect(generated).not.toContain('GetConfigResponse');
     expect(generated).not.toContain('_getConfig');
+    expect(generated).not.toContain('SearchCodecsConfig');
     expect(generated).not.toContain('\n\n\n');
     expect(generated).toContain("| { path: '/'; render: 'static' }");
     expect(generated).toContain("| { path: '/about'; render: 'static' }");
   });
 
-  test('generates paths while skipping ignored/layout files and missing getConfig', async () => {
+  test('emits page and layout paths while skipping ignored files and missing getConfig', async () => {
     const generated = await generateFsRouterTypes(
       path.join(fixturesDir, 'plugin-fs-router-typegen-complex', 'pages'),
     );
@@ -158,6 +208,7 @@ import type { getConfig as File_ØnéTwoThree_getConfig } from './pages/øné_tw
     expect(generated).toContain(
       `import type { getConfig as File_DocsIndex_getConfig } from './pages/docs/index';`,
     );
+    // layout files are not imported and their filename is never leaked
     expect(generated).not.toContain('_layout');
     expect(generated).not.toContain('_components');
     expect(generated).toContain(
@@ -170,6 +221,10 @@ import type { getConfig as File_ØnéTwoThree_getConfig } from './pages/øné_tw
       "| ({ path: '/admin/dashboard' } & GetConfigResponse<typeof File_AdminDashboard_getConfig>)",
     );
     expect(generated).toContain("| { path: '/blog/[slug]'; render: 'static' }");
+    // the layout at docs/_layout.tsx is emitted as a layout path
+    expect(generated).toContain('type Layout =');
+    expect(generated).toContain("| { path: '/docs' }");
+    expect(generated).toContain('layouts: Layout;');
     expect(generated).toContain("declare module 'waku/router'");
   });
 });

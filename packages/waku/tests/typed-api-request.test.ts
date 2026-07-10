@@ -1,8 +1,11 @@
 import { expectType } from 'ts-expect';
 import type { TypeEqual } from 'ts-expect';
 import { describe, expect, it } from 'vitest';
-import { getPathMapping, parsePathWithSlug } from '../src/lib/utils/path.js';
 import type { ApiContext } from '../src/router/create-pages-utils/inferred-path-types.js';
+import {
+  getPathMapping,
+  parsePathWithSlug,
+} from '../src/router/isomorphic-utils/path-spec.js';
 
 /**
  * Tests for ApiContext<Path> - typed API route parameters
@@ -13,7 +16,7 @@ import type { ApiContext } from '../src/router/create-pages-utils/inferred-path-
  * @see https://github.com/wakujs/waku/issues/1906
  */
 
-describe('ApiParams type tests', () => {
+describe('ApiContext params type tests', () => {
   it('extracts single slug parameter', () => {
     type Params = ApiContext<'/users/[id]'>['params'];
     expectType<TypeEqual<Params, { id: string }>>(true);

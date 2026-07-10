@@ -1,6 +1,7 @@
-import type { RouteProps } from '../common.js';
+import type { SearchCodecsConfig } from '../base-types.js';
 import type { PathWithoutSlug } from '../create-pages.js';
-import type { Join, Prettify, ReplaceAll, Split } from '../util-types.js';
+import type { RouteProps } from '../isomorphic-utils/route-path.js';
+import type { Join, Prettify, ReplaceAll, Split } from './util-types.js';
 
 type ReadOnlyStringTupleList = readonly (readonly string[])[];
 
@@ -57,7 +58,17 @@ type ReplaceHelper<
           [...SlugCountArr, null],
           [...Result, StaticSlugs[SlugCountArr['length']]]
         >
-      : ReplaceHelper<Rest, StaticSlugs, SlugCountArr, [...Result, PathPart]>
+      : PathPart extends `${infer Prefix}[${string}]${infer Suffix}`
+        ? ReplaceHelper<
+            Rest,
+            StaticSlugs,
+            [...SlugCountArr, null],
+            [
+              ...Result,
+              `${Prefix}${StaticSlugs[SlugCountArr['length']]}${Suffix}`,
+            ]
+          >
+        : ReplaceHelper<Rest, StaticSlugs, SlugCountArr, [...Result, PathPart]>
   : Result;
 
 /**
@@ -77,8 +88,7 @@ type CollectPathsForStaticSlugPage<Page extends StaticSlugPage> = Page extends {
   path: infer Path extends string;
   render: 'static';
   staticPaths: infer StaticPaths extends
-    | readonly string[]
-    | ReadOnlyStringTupleList;
+    readonly string[] | ReadOnlyStringTupleList;
 }
   ? StaticPaths extends readonly string[]
     ? ReplaceSlugSet<Path, StaticPaths[number]>
@@ -160,7 +170,7 @@ type _GetSlugs<
 > = SplitRoute extends []
   ? Result
   : SplitRoute extends [`${infer MaybeSlug}`, ...infer Rest extends string[]]
-    ? MaybeSlug extends `[${infer Slug}]`
+    ? MaybeSlug extends `${string}[${infer Slug}]${string}`
       ? _GetSlugs<Route, Rest, [...Result, Slug]>
       : _GetSlugs<Route, Rest, Result>
     : Result;
@@ -170,6 +180,13 @@ export type GetSlugs<Route extends string> = _GetSlugs<Route>;
 /** Paths with slugs as string literals */
 export type PagePath<Config> = Config extends {
   pages: { path: infer Path };
+}
+  ? Path
+  : never;
+
+/** Layout paths with slugs as string literals */
+export type LayoutPath<Config> = Config extends {
+  layouts: { path: infer Path };
 }
   ? Path
   : never;
@@ -185,21 +202,67 @@ type CleanWildcard<Slug extends string> = Slug extends `...${infer Wildcard}`
 type SlugTypes<Path extends string> =
   GetSlugs<Path> extends string[]
     ? {
-        [Slug in GetSlugs<Path>[number] as CleanWildcard<Slug>]: IndividualSlugType<Slug>;
+        [
+          Slug in GetSlugs<Path>[number] as CleanWildcard<Slug>
+        ]: IndividualSlugType<Slug>;
       }
     : never;
 
-/** Extracts route parameters from an API path pattern. */
-export type ApiParams<Path extends string> = Prettify<SlugTypes<Path>>;
+/** Extracts route parameters from a route path. */
+export type RouteParams<Path extends string> = Prettify<SlugTypes<Path>>;
 
 /** Context object passed to API route handlers with typed route parameters. */
 export interface ApiContext<Path extends string> {
-  readonly params: ApiParams<Path>;
+  readonly params: RouteParams<Path>;
 }
+
+/**
+ * Bring-your-own search-params codec: converts the URL's `query` string to a
+ * typed `search` object and back, identified by a stable `id`. Waku provides
+ * this contract and the integration; the implementation (a library, an adapter
+ * for nuqs/zod, or a hand-written object) lives outside core. `parse` may throw
+ * to reject a malformed query (the framework turns it into a 400). `serialize`
+ * must return an already URL-encoded query string (e.g. via
+ * `URLSearchParams.toString()`); it is placed after `?` in the href as-is.
+ */
+export type Unstable_SearchCodec<Search extends Record<string, unknown>> = {
+  id: string;
+  parse: (query: string) => Search;
+  serialize: (search: Search) => string;
+};
+
+/** The typed `search` for a route path, or `never` if none. */
+export type RouteSearch<Path extends string> =
+  Path extends keyof SearchCodecsConfig
+    ? SearchCodecsConfig[Path] extends Unstable_SearchCodec<infer Search>
+      ? Search
+      : never
+    : never;
+
+/**
+ * Builds the `SearchCodecsConfig` augmentation from a `Page` union: maps each
+ * page that declared `unstable_searchCodec` in getConfig to its codec, keyed by
+ * path. Used by the fs-router typegen.
+ */
+export type SearchCodecsForPages<Pages> = {
+  [
+    Page in Extract<Pages, { unstable_searchCodec: unknown }> as Page extends {
+      path: infer Path extends string;
+    }
+      ? Path
+      : never
+  ]: Page extends { unstable_searchCodec: infer Codec } ? Codec : never;
+};
+
+/** A `search` prop, present only when the route has a search codec. */
+type SearchProps<Path extends string> = [RouteSearch<Path>] extends [never]
+  ? {}
+  : { search: RouteSearch<Path> };
 
 export type PropsForPages<Path extends string> = Prettify<
   Omit<RouteProps<ReplaceAll<Path, `[${string}]`, string>>, 'hash'> &
-    SlugTypes<Path>
+    SlugTypes<Path> &
+    SearchProps<Path>
 >;
 
 type GetResponseType<Response extends { render: string }> =

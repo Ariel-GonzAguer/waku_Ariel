@@ -1,23 +1,45 @@
 import rsc from '@vitejs/plugin-rsc';
 import type { PluginOption } from 'vite';
 import type { Config } from '../../config.js';
+import { adapterAliasPlugin } from './adapter-alias.js';
 import { allowServerPlugin } from './allow-server.js';
+import { appEntriesPlugin } from './app-entries.js';
+import { buildIdPlugin } from './build-id.js';
 import { buildMetadataPlugin } from './build-metadata.js';
-import { buildStaticFilesPlugin } from './build-static-files.js';
-import { defaultAdapterPlugin } from './default-adapter.js';
+import { environmentsPlugin } from './environments.js';
 import { extraPlugins } from './extra-plugins.js';
-import { fallbackHtmlPlugin } from './fallback-html.js';
 import { fsRouterTypegenPlugin } from './fs-router-typegen.js';
-import { mainPlugin } from './main.js';
+import { htmlShellPlugin } from './html-shell.js';
 import { notFoundPlugin } from './not-found.js';
 import { patchRsdwPlugin } from './patch-rsdw.js';
 import { privateDirPlugin } from './private-dir.js';
-import { userEntriesPlugin } from './user-entries.js';
+import { rscDevtoolsPlugin } from './rsc-devtools.js';
+import { staticBuildPlugin } from './static-build.js';
 import { virtualConfigPlugin } from './virtual-config.js';
 
+const hasPluginName = (plugin: PluginOption, name: string): boolean => {
+  if (!plugin) {
+    return false;
+  }
+  if (Array.isArray(plugin)) {
+    return plugin.some((item) => hasPluginName(item, name));
+  }
+  return typeof plugin === 'object' && 'name' in plugin && plugin.name === name;
+};
+
+const excludeOverriddenPlugins = (
+  config: Pick<Required<Config>, 'vite'>,
+  plugins: PluginOption[],
+) =>
+  plugins.filter((plugin) => {
+    if (!plugin || Array.isArray(plugin) || !('name' in plugin)) {
+      return true;
+    }
+    return !hasPluginName(config.vite?.plugins, plugin.name);
+  });
+
 export function combinedPlugins(config: Required<Config>): PluginOption {
-  return [
-    extraPlugins(config),
+  const ourPlugins = [
     allowServerPlugin(), // apply `allowServer` DCE before "use client" transform
     rsc({
       serverHandler: false,
@@ -25,16 +47,22 @@ export function combinedPlugins(config: Required<Config>): PluginOption {
       useBuildAppHook: true,
       clientChunks: (meta) => meta.serverChunk,
     }),
-    mainPlugin(config),
-    userEntriesPlugin(config),
+    rscDevtoolsPlugin(),
+    buildIdPlugin(),
+    environmentsPlugin(config),
+    appEntriesPlugin(config),
     virtualConfigPlugin(config),
-    defaultAdapterPlugin(config),
+    adapterAliasPlugin(config),
     notFoundPlugin(),
     patchRsdwPlugin(),
     buildMetadataPlugin(config),
-    buildStaticFilesPlugin(config),
+    staticBuildPlugin(config),
     privateDirPlugin(config),
-    fallbackHtmlPlugin(),
+    htmlShellPlugin(),
     fsRouterTypegenPlugin(config),
+  ];
+  return [
+    extraPlugins(config),
+    ...excludeOverriddenPlugins(config, ourPlugins),
   ];
 }
