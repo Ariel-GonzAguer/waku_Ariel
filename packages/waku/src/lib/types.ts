@@ -1,10 +1,15 @@
 import type { ReactNode } from 'react';
 import type { Config } from '../config.js';
-import type { Etags } from './utils/etags.js';
+import type { Etags } from './utils-isomorphic/etags.js';
+import type { PreviewServer } from './vite-rsc/preview.js';
 
 type Elements = Record<string, unknown>;
 
-export type Unstable_RenderRsc = (
+/**
+ * Serializes slots, an optional server function return value, and validators
+ * into a Flight stream.
+ */
+export type RenderRsc = (
   elements: Elements,
   options?: {
     value?: unknown;
@@ -13,15 +18,11 @@ export type Unstable_RenderRsc = (
   },
 ) => Promise<ReadableStream>;
 
-export type Unstable_ParseRsc = (
-  rscStream: ReadableStream,
-) => Promise<Elements>;
-
-export type Unstable_RenderHtml = (
+/** Renders an HTML document using a Flight stream and an HTML tree containing Slots. */
+export type RenderHtml = (
   elementsStream: ReadableStream,
   html: ReactNode,
-  options: {
-    rscPath: string;
+  options?: {
     formState?: unknown;
     status?: number;
     nonce?: string;
@@ -29,63 +30,73 @@ export type Unstable_RenderHtml = (
   },
 ) => Promise<Response>;
 
-export type Unstable_EmitFile = (
-  filePath: string,
-  body: ReadableStream,
-) => Promise<void>;
+export type RenderHtmlFallback = (options?: {
+  nonce?: string;
+  unstable_extraScriptContent?: string;
+}) => Promise<Response>;
 
-export type Unstable_HandleRequest = (
+export type EmitFile = (filePath: string, body: ReadableStream) => Promise<void>;
+
+/**
+ * Dispatches payload, server function, and HTTP requests; return null to leave
+ * a request unhandled.
+ */
+export type HandleRequest = (
   input: (
-    | { type: 'component'; rscPath: string; rscParams: unknown }
+    | { type: 'rsc'; rscPath: string; rscParams: unknown }
     | {
-        type: 'function';
+        type: 'call';
         fn: (...args: unknown[]) => Promise<unknown>;
         args: unknown[];
       }
     | {
-        type: 'action';
-        fn: () => Promise<unknown>;
+        type: 'http';
+        tryAction?: () => Promise<
+          { action: true; formState: unknown } | { action: false; formData: FormData }
+        >;
       }
-    | { type: 'custom' }
   ) & {
     pathname: string;
     req: Request;
     etags?: Etags;
   },
   utils: {
-    renderRsc: Unstable_RenderRsc;
-    parseRsc: Unstable_ParseRsc;
-    renderHtml: Unstable_RenderHtml;
+    renderRsc: RenderRsc;
+    renderHtml: RenderHtml;
+    renderHtmlFallback: RenderHtmlFallback;
     loadBuildMetadata: (key: string) => Promise<string | undefined>;
   },
-) => Promise<ReadableStream | Response | 'fallback' | null | undefined>;
+) => Promise<ReadableStream | Response | null | undefined>;
 
-export type Unstable_HandleBuild = (utils: {
-  renderRsc: Unstable_RenderRsc;
-  parseRsc: Unstable_ParseRsc;
-  renderHtml: Unstable_RenderHtml;
-  rscPath2pathname: (rscPath: string) => string;
+/** Emits prerendered payloads, HTML and build metadata through the supplied utilities. */
+export type HandleBuild = (utils: {
+  renderRsc: RenderRsc;
+  renderHtml: RenderHtml;
+  rscPathToFileName: (rscPath: string) => string;
   saveBuildMetadata: (key: string, value: string) => Promise<void>;
-  generateFile: (
+  generateFile: (fileName: string, body: ReadableStream | string) => Promise<void>;
+  generateDefaultHtml: (
     fileName: string,
-    body: ReadableStream | string,
+    options?: Parameters<RenderHtmlFallback>[0],
   ) => Promise<void>;
-  generateDefaultHtml: (fileName: string) => Promise<void>;
   unstable_registerPrunableFile: (srcPath: string) => void;
 }) => Promise<void>;
 
-export type Unstable_Handlers = {
-  handleRequest: Unstable_HandleRequest;
-  handleBuild: Unstable_HandleBuild;
+/** Runtime and build handlers passed to a Waku adapter. */
+export type Handlers = {
+  handleRequest: HandleRequest;
+  handleBuild: HandleBuild;
   [someOtherProperty: string]: unknown;
 };
 
-export type Unstable_ServerEntry = {
+/** Complete request and build entry produced by an adapter, or authored directly. */
+export type ServerEntry = {
   fetch: (req: Request, ...args: any[]) => Response | Promise<Response>;
   build: (
     utils: {
-      emitFile: Unstable_EmitFile;
+      emitFile: EmitFile;
       unstable_registerPrunableFile: (srcPath: string) => void;
+      unstable_startPreviewServer: () => Promise<PreviewServer>;
     },
     ...args: any[]
   ) => Promise<void>;
@@ -95,25 +106,23 @@ export type Unstable_ServerEntry = {
   [someOtherProperty: string]: unknown;
 };
 
-export type Unstable_ProcessRequest = (
-  arg: Parameters<Unstable_ServerEntry['fetch']>[0],
-) => Promise<Response | null>;
+export type ProcessRequest = (arg: Parameters<ServerEntry['fetch']>[0]) => Promise<Response | null>;
 
-export type Unstable_ProcessBuild = (
-  arg: Parameters<Unstable_ServerEntry['build']>[0],
+export type ProcessBuild = (
+  arg: Omit<Parameters<ServerEntry['build']>[0], 'unstable_startPreviewServer'>,
 ) => Promise<void>;
 
-export type Unstable_CreateServerEntryAdapter = <Options>(
+export type CreateServerEntryAdapter = <Options>(
   fn: (
     args: {
-      handlers: Unstable_Handlers;
-      processRequest: Unstable_ProcessRequest;
-      processBuild: Unstable_ProcessBuild;
-      setAllEnv: (newEnv: Readonly<Record<string, unknown>>) => void;
+      handlers: Handlers;
+      processRequest: ProcessRequest;
+      processBuild: ProcessBuild;
+      unstable_setAllEnv: (newEnv: Readonly<Record<string, unknown>>) => void;
+      immutableFiles: ReadonlySet<string>;
       config: Omit<Required<Config>, 'vite'>;
       isBuild: boolean;
-      notFoundHtml: string;
     },
     options?: Options,
-  ) => Unstable_ServerEntry,
-) => (handlers: Unstable_Handlers, options?: Options) => Unstable_ServerEntry;
+  ) => ServerEntry,
+) => (handlers: Handlers, options?: Options) => ServerEntry;

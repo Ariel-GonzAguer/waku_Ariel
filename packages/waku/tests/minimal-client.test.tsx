@@ -1,34 +1,30 @@
 // @vitest-environment happy-dom
 
-import { Suspense, act, useState } from 'react';
+import { Component, StrictMode, Suspense, act, use, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import { ETAGS_ID } from '../src/lib/utils-isomorphic/etags.js';
+import { callServerRsc, createBuildIdMismatchForTest } from '../src/minimal/client-runtime.js';
 import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  test,
-  vi,
-} from 'vitest';
-import { ETAG_ID_PREFIX, IMMUTABLE_ETAG } from '../src/lib/utils/etags.js';
-import { fetchRscStore } from '../src/minimal/client-utils/fetch-store.js';
+  clearInitialRscEntries,
+  getInitialRscEntry,
+} from '../src/minimal/client-utils/initial-rsc-store.js';
 import {
-  Root,
-  Slot,
-  unstable_callServerRsc,
-  unstable_fetchRsc,
-  unstable_prefetchRsc,
-  unstable_registerCallServerElementsListener,
-  unstable_registerFetchEnhancer,
-  unstable_registerFetchRscInputTransformer,
-  useElementsPromise_UNSTABLE,
-  useRefetch,
+  clearRootCachedEtags,
+  getDefaultRootStore,
+  registerRootStore,
+} from '../src/minimal/client-utils/root-store.js';
+import {
+  Children_UNSTABLE as Children,
+  Root_UNSTABLE as Root,
+  Slot_UNSTABLE as Slot,
+  unstable_shouldReloadForBuildIdMismatch as shouldReloadForBuildIdMismatch,
+  useFetchRsc_UNSTABLE,
+  useMergeElements_UNSTABLE,
 } from '../src/minimal/client.js';
 
-type CallServer = (funcId: string, args: unknown[]) => Promise<unknown>;
+type CallServer = (serverFunctionId: string, args: unknown[]) => Promise<unknown>;
 
 const mocks = vi.hoisted(() => ({
   createFromFetch:
@@ -38,8 +34,7 @@ const mocks = vi.hoisted(() => ({
         options?: { callServer?: CallServer },
       ) => Promise<Record<string, unknown>>
     >(),
-  encodeReply:
-    vi.fn<(value: unknown) => Promise<string | URLSearchParams | FormData>>(),
+  encodeReply: vi.fn<(value: unknown) => Promise<string | URLSearchParams | FormData>>(),
   createTemporaryReferenceSet: vi.fn<() => Map<string, unknown>>(),
 }));
 
@@ -59,18 +54,32 @@ const resolvedThenable = <T,>(value: T): Promise<T> =>
     value,
   });
 
-// The client store is a module singleton; reset it between tests.
-const clientStore = fetchRscStore as unknown as Record<string, unknown>;
+const useRefetch = () => {
+  const fetchRsc = useFetchRsc_UNSTABLE();
+  const mergeElements = useMergeElements_UNSTABLE();
+  return (rscPath: string, rscParams?: unknown) => mergeElements(fetchRsc(rscPath, rscParams));
+};
 
-const track = <T,>(unregister: T): T => unregister;
+type Refetch = ReturnType<typeof useRefetch>;
 
-const stubFetch = () =>
-  unstable_registerFetchEnhancer(
-    () => async () => new Response('{}', { status: 200 }),
-  );
+const stubFetch = () => vi.stubGlobal('fetch', async () => new Response('{}', { status: 200 }));
 
-beforeAll(() => {
+let fetchRsc: ReturnType<typeof useFetchRsc_UNSTABLE>;
+
+beforeAll(async () => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+  const Probe = () => {
+    const rootlessFetch = useFetchRsc_UNSTABLE();
+    useEffect(() => {
+      fetchRsc = rootlessFetch;
+    });
+    return null;
+  };
+  const root = createRoot(document.createElement('div'));
+  await act(async () => {
+    root.render(<Probe />);
+  });
+  act(() => root.unmount());
 });
 
 afterAll(() => {
@@ -88,48 +97,437 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const key of Object.keys(clientStore)) {
-    delete clientStore[key];
-  }
+  clearInitialRscEntries();
   delete (globalThis as any).__WAKU_PREFETCHED__;
   vi.unstubAllGlobals();
+  sessionStorage.clear();
   vi.unstubAllEnvs();
   vi.clearAllMocks();
 });
 
-describe('minimal/client prefetch', () => {
-  test('unstable_prefetchRsc returns a decoded Promise<Elements>', async () => {
-    // Minimal no longer parks or reuses prefetches; it just fetches + decodes
-    // and hands the promise back to the caller (the router holds it).
-    const fetchMock = vi.fn<typeof fetch>(
-      async () => new Response('prefetched'),
+describe('minimal/client fetch', () => {
+  test('a cancelled Slot leaves siblings mounted and recovers when its element changes', async () => {
+    const cancellation = Object.assign(new Error('Flight error'), {
+      digest: 'WAKU_CANCEL_RENDER',
+    });
+    const Cancelled = () => {
+      throw cancellation;
+    };
+    mocks.createFromFetch.mockReturnValue(
+      resolvedThenable({ main: <Cancelled />, sibling: 'sibling' }),
     );
-    track(unstable_registerFetchEnhancer(() => fetchMock));
+    stubFetch();
+    let merge!: ReturnType<typeof useMergeElements_UNSTABLE>;
+    const Probe = () => {
+      const mergeElements = useMergeElements_UNSTABLE();
+      useEffect(() => {
+        merge = mergeElements;
+      }, [mergeElements]);
+      return null;
+    };
+    const caught = vi.fn();
+    const container = document.createElement('div');
+    const root = createRoot(container, { onCaughtError: caught });
+    try {
+      await act(async () =>
+        root.render(
+          <Root initialRscPath="cancel">
+            <Probe />
+            <Slot id="main" />
+            <Slot id="sibling" />
+          </Root>,
+        ),
+      );
+      expect(container.textContent).toBe('sibling');
+      expect(caught).toHaveBeenCalledWith(cancellation, expect.anything());
+      await act(async () => {
+        await merge(Promise.resolve({ main: 'recovered' }));
+      });
+      expect(container.textContent).toBe('recoveredsibling');
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test('a cancelled update retains Slot content and preserves subsequent edits on recovery', async () => {
+    const cancellation = Object.assign(new Error('Flight error'), {
+      digest: 'WAKU_CANCEL_RENDER',
+    });
+    const Cancelled = () => {
+      throw cancellation;
+    };
+    const mounted = vi.fn();
+    const Counter = ({ label }: { label: string }) => {
+      const [count, setCount] = useState(0);
+      useEffect(() => {
+        mounted();
+      }, []);
+      return (
+        <button onClick={() => setCount(count + 1)}>
+          {label}:{count}
+        </button>
+      );
+    };
+    mocks.createFromFetch.mockReturnValue(
+      resolvedThenable({
+        main: <Counter key="content" label="original" />,
+        sibling: 'sibling',
+      }),
+    );
+    stubFetch();
+    let merge!: ReturnType<typeof useMergeElements_UNSTABLE>;
+    const Probe = () => {
+      const fn = useMergeElements_UNSTABLE();
+      useEffect(() => {
+        merge = fn;
+      }, [fn]);
+      return null;
+    };
+    const container = document.createElement('div');
+    const root = createRoot(container, { onCaughtError: () => {} });
+    try {
+      await act(async () => {
+        root.render(
+          <Root initialRscPath="update-cancel">
+            <Probe />
+            <Slot id="main" />
+            <Slot id="sibling" />
+          </Root>,
+        );
+      });
+      await act(async () => {
+        await merge(Promise.resolve({ main: <Cancelled />, sibling: 'updated sibling' }));
+      });
+      expect(container.textContent).toBe('original:0updated sibling');
+      await act(async () => {
+        container.querySelector('button')!.click();
+      });
+      expect(container.textContent).toBe('original:1updated sibling');
+      const mountCount = mounted.mock.calls.length;
+      await act(async () => {
+        await merge(
+          Promise.resolve({
+            main: <Counter key="content" label="recovered" />,
+          }),
+        );
+      });
+      expect(container.textContent).toBe('recovered:1updated sibling');
+      expect(mounted).toHaveBeenCalledTimes(mountCount);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test.each([false, true])(
+    'a late cancellation clears an unfinished Slot and permits recovery (retained: %s)',
+    async (retained) => {
+      const cancellation = Object.assign(new Error('Flight error'), {
+        digest: 'WAKU_CANCEL_RENDER',
+      });
+      const gate = Promise.withResolvers<string>();
+      const Pending = () => use(gate.promise);
+      const Cancelled = () => {
+        throw cancellation;
+      };
+      mocks.createFromFetch.mockReturnValue(
+        resolvedThenable({ main: 'original', sibling: 'sibling' }),
+      );
+      stubFetch();
+      let merge!: ReturnType<typeof useMergeElements_UNSTABLE>;
+      const Probe = () => {
+        const fn = useMergeElements_UNSTABLE();
+        useEffect(() => {
+          merge = fn;
+        }, [fn]);
+        return null;
+      };
+      class AppBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+        state = { failed: false };
+        static getDerivedStateFromError() {
+          return { failed: true };
+        }
+        render() {
+          return this.state.failed ? 'app fallback' : this.props.children;
+        }
+      }
+      const container = document.createElement('div');
+      const root = createRoot(container, { onCaughtError: () => {} });
+      try {
+        await act(async () => {
+          root.render(
+            <AppBoundary>
+              <Root initialRscPath="late-cancel">
+                <Probe />
+                <Slot id="main" />
+                <Slot id="sibling" />
+              </Root>
+            </AppBoundary>,
+          );
+        });
+        expect(container.textContent).toBe('originalsibling');
+        await act(async () => {
+          await merge(
+            Promise.resolve({
+              main: (
+                <Suspense fallback="loading">
+                  <Pending />
+                </Suspense>
+              ),
+            }),
+          );
+        });
+        expect(container.textContent).toBe('loadingsibling');
+        if (retained) {
+          await act(async () => {
+            await merge(Promise.resolve({ main: <Cancelled /> }));
+          });
+          expect(container.textContent).toBe('loadingsibling');
+        }
+        await act(async () => {
+          gate.reject(cancellation);
+        });
+        expect(container.textContent).toBe('sibling');
+        await act(async () => {
+          await merge(Promise.resolve({ main: 'recovered' }));
+        });
+        expect(container.textContent).toBe('recoveredsibling');
+      } finally {
+        act(() => root.unmount());
+      }
+    },
+  );
+
+  test('a cancelled Slot renders its retained element with current client children', async () => {
+    const Cancelled = vi.fn(() => {
+      throw Object.assign(new Error('Flight error'), {
+        digest: 'WAKU_CANCEL_RENDER',
+      });
+    });
+    mocks.createFromFetch.mockReturnValue(
+      resolvedThenable({
+        main: (
+          <main>
+            <Children />
+          </main>
+        ),
+      }),
+    );
+    stubFetch();
+    let merge!: ReturnType<typeof useMergeElements_UNSTABLE>;
+    let setLabel!: (label: string) => void;
+    const App = () => {
+      const mergeElements = useMergeElements_UNSTABLE();
+      const [label, updateLabel] = useState('original');
+      useEffect(() => {
+        merge = mergeElements;
+        setLabel = updateLabel;
+      }, [mergeElements]);
+      return <Slot id="main">{label}</Slot>;
+    };
+    const container = document.createElement('div');
+    const root = createRoot(container, { onCaughtError: () => {} });
+    try {
+      await act(async () => {
+        root.render(
+          <Root initialRscPath="cancel-children">
+            <App />
+          </Root>,
+        );
+      });
+      expect(container.querySelector('main')?.textContent).toBe('original');
+      await act(async () => {
+        await merge(Promise.resolve({ main: <Cancelled /> }));
+      });
+      const attempts = Cancelled.mock.calls.length;
+      expect(attempts).toBeGreaterThan(0);
+      await act(async () => {
+        setLabel('updated');
+      });
+      expect(container.querySelector('main')?.textContent).toBe('updated');
+      expect(Cancelled).toHaveBeenCalledTimes(attempts);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test('a cancelled Slot id change retains its displayed content and accepts another id', async () => {
+    const Cancelled = () => {
+      throw Object.assign(new Error('Flight error'), {
+        digest: 'WAKU_CANCEL_RENDER',
+      });
+    };
+    mocks.createFromFetch.mockReturnValue(
+      resolvedThenable({ a: 'page A', b: <Cancelled />, c: 'page C' }),
+    );
+    stubFetch();
+    let select!: (id: string) => void;
+    const App = () => {
+      const [id, setId] = useState('a');
+      useEffect(() => {
+        select = setId;
+      }, []);
+      return (
+        <Root initialRscPath="cancel-id-change">
+          <Slot id={id} />
+        </Root>
+      );
+    };
+    const container = document.createElement('div');
+    const root = createRoot(container, { onCaughtError: () => {} });
+    try {
+      await act(async () => {
+        root.render(<App />);
+      });
+      expect(container.textContent).toBe('page A');
+      await act(async () => {
+        select('b');
+      });
+      expect(container.textContent).toBe('page A');
+      await act(async () => {
+        select('c');
+      });
+      expect(container.textContent).toBe('page C');
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test('a Slot propagates application errors to the app error boundary', async () => {
+    const failure = new Error('application failure');
+    const Broken = () => {
+      throw failure;
+    };
+    mocks.createFromFetch.mockReturnValue(resolvedThenable({ main: <Broken /> }));
+    stubFetch();
+    class AppBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+      state = { failed: false };
+      static getDerivedStateFromError(error: unknown) {
+        expect(error).toBe(failure);
+        return { failed: true };
+      }
+      render() {
+        return this.state.failed ? 'app fallback' : this.props.children;
+      }
+    }
+    const container = document.createElement('div');
+    const root = createRoot(container, { onCaughtError: vi.fn() });
+    try {
+      await act(async () =>
+        root.render(
+          <Root initialRscPath="failure">
+            <AppBoundary>
+              <Slot id="main" />
+            </AppBoundary>
+          </Root>,
+        ),
+      );
+      expect(container.textContent).toBe('app fallback');
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  test('a fetch returns the decoded elements', async () => {
+    // Minimal only fetches + decodes and hands the promise back to the caller.
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response('prefetched'));
+    vi.stubGlobal('fetch', fetchMock);
     const rscParams = new URLSearchParams({ query: 'x=1' });
 
-    const elements = await unstable_prefetchRsc('R/next.txt', rscParams);
+    const elements = await fetchRsc('R/next.txt', rscParams);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(mocks.createFromFetch).toHaveBeenCalledTimes(1);
-    expect(elements).toEqual({ _value: null, text: 'prefetched' });
+    expect(elements).toEqual({ text: 'prefetched' });
   });
 
-  test('a fetch after a prefetch issues its own request (minimal holds nothing)', async () => {
-    // No prefetch cache: each prefetch and each fetch is an independent
-    // request. Reuse of the prefetched shell is the router's job.
+  test('each fetch issues a new request for the same input', async () => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response('x'));
-    track(unstable_registerFetchEnhancer(() => fetchMock));
+    vi.stubGlobal('fetch', fetchMock);
     const rscParams = new URLSearchParams({ query: 'x=1' });
 
-    await unstable_prefetchRsc('R/next.txt', rscParams);
-    await unstable_fetchRsc('R/next.txt', rscParams);
+    await fetchRsc('R/next.txt', rscParams);
+    await fetchRsc('R/next.txt', rscParams);
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(mocks.createFromFetch).toHaveBeenCalledTimes(2);
   });
 
-  test('server actions use the current fetch, not the one a prefetch decoded with', async () => {
-    // Capture the callServer baked into the prefetch-decoded elements.
+  test('Root releases its initial fetch after committing', async () => {
+    mocks.createFromFetch.mockReturnValue(resolvedThenable({ _value: null, App: 'app' }));
+    stubFetch();
+    const rscParams = { value: 1 };
+    const render = async () => {
+      const root = createRoot(document.createElement('div'));
+      await act(async () => {
+        root.render(
+          <StrictMode>
+            <Root initialRscPath="R/app.txt" initialRscParams={rscParams}>
+              <Suspense fallback={null}>
+                <Slot id="App" />
+              </Suspense>
+            </Root>
+          </StrictMode>,
+        );
+      });
+      return root;
+    };
+
+    const firstRoot = await render();
+    expect(mocks.createFromFetch).toHaveBeenCalledTimes(1);
+    act(() => firstRoot.unmount());
+
+    const secondRoot = await render();
+    expect(mocks.createFromFetch).toHaveBeenCalledTimes(2);
+    act(() => secondRoot.unmount());
+  });
+
+  test('bounds uncommitted initial fetches', () => {
+    const first = getInitialRscEntry('0', undefined, () => Promise.resolve({}));
+    for (let index = 1; index <= 32; index += 1) {
+      void getInitialRscEntry(String(index), undefined, () => Promise.resolve({}));
+    }
+    const create = vi.fn(() => Promise.resolve({}));
+
+    expect(getInitialRscEntry('0', undefined, create)).not.toBe(first);
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  test('a Root that suspended on its initial fetch gets the rejection, not another fetch', async () => {
+    mocks.createFromFetch.mockImplementation(() => Promise.reject(new Error('failed')));
+    stubFetch();
+    class Catch extends Component<{ children: ReactNode }, { error?: unknown }> {
+      constructor(props: { children: ReactNode }) {
+        super(props);
+        this.state = {};
+      }
+      static getDerivedStateFromError(error: unknown) {
+        return { error };
+      }
+      render() {
+        return 'error' in this.state ? String(this.state.error) : this.props.children;
+      }
+    }
+
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <Root initialRscPath="R/app.txt">
+          <Catch>
+            <Slot id="App" />
+          </Catch>
+        </Root>,
+      );
+    });
+
+    expect(container.textContent).toBe('Error: failed');
+    expect(mocks.createFromFetch).toHaveBeenCalledOnce();
+
+    act(() => root.unmount());
+  });
+
+  test('server actions use the current fetch, not the one elements decoded with', async () => {
+    // Capture the callServer baked into the fetched elements.
     let callServer: CallServer | undefined;
     mocks.createFromFetch.mockImplementation((_responsePromise, options) => {
       callServer ??= options?.callServer;
@@ -139,14 +537,11 @@ describe('minimal/client prefetch', () => {
     const prefetchFetch = vi.fn<typeof fetch>(async () => new Response('p'));
     const actionFetch = vi.fn<typeof fetch>(async () => new Response('n'));
 
-    // Prefetch with one fetch...
-    const unregisterPrefetch = unstable_registerFetchEnhancer(
-      () => prefetchFetch,
-    );
-    await unstable_prefetchRsc('R/page.txt', undefined);
-    unregisterPrefetch();
+    // Fetch elements with one fetch...
+    vi.stubGlobal('fetch', prefetchFetch);
+    await fetchRsc('R/page.txt');
     // ...then the app registers a different fetch.
-    track(unstable_registerFetchEnhancer(() => actionFetch));
+    vi.stubGlobal('fetch', actionFetch);
 
     // A server action must use the currently registered fetch: the callServer
     // closure does not pin the fetch the prefetch was decoded with.
@@ -157,12 +552,107 @@ describe('minimal/client prefetch', () => {
   });
 });
 
+describe('minimal/client transport failures', () => {
+  const redirectedResponse = (url: string) =>
+    ({
+      redirected: true,
+      url,
+      ok: true,
+      status: 200,
+      text: async () => 'the payload',
+    }) as unknown as Response;
+
+  test('a redirect within the rsc endpoint is decoded as the payload', async () => {
+    vi.stubGlobal('fetch', async () =>
+      redirectedResponse(`${window.location.origin}/RSC/R/exists.txt`),
+    );
+
+    // decoded from the response the redirect landed on
+    await expect(fetchRsc('R/redirect.txt')).resolves.toMatchObject({
+      text: 'the payload',
+    });
+  });
+
+  test('a redirect the fetch did not follow is reported as a status', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        ({
+          redirected: false,
+          url: `${window.location.origin}/RSC/R/next.txt`,
+          ok: false,
+          status: 307,
+          statusText: 'Temporary Redirect',
+          headers: new Headers({ location: '/login' }),
+          text: async () => '',
+        }) as unknown as Response,
+    );
+
+    const error = await fetchRsc('R/next.txt').catch((e: unknown) => e);
+
+    // waku never reads Location, so a fetch enhancer using redirect: 'manual'
+    // is not supported. Decided 2026-07-30; revisit with a real use case.
+    expect(error).toMatchObject({
+      message: 'Temporary Redirect',
+      cause: { status: 307 },
+    });
+  });
+
+  test('a redirected response is decoded like any other', async () => {
+    // where the response came from does not matter, only what it carries
+    const url = 'https://login.example/anywhere';
+    vi.stubGlobal('fetch', async () => redirectedResponse(url));
+    mocks.createFromFetch.mockResolvedValueOnce({ App: 'ok' });
+
+    await expect(fetchRsc('R/next.txt')).resolves.toEqual({
+      App: 'ok',
+    });
+  });
+
+  test('an rscPath that a URL path does not keep rejects without a request', async () => {
+    const fetchFn = vi.fn();
+    vi.stubGlobal('fetch', fetchFn);
+
+    await expect(fetchRsc('../uploads/avatar')).rejects.toThrow('Invalid rscPath');
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  test('a refused rscPath rejects the response, which closes the dev debug channel', async () => {
+    await fetchRsc('../uploads/avatar').catch(() => {});
+
+    await expect(mocks.createFromFetch.mock.calls[0]?.[0]).rejects.toThrow('Invalid rscPath');
+  });
+
+  test('a network error passes through unchanged', async () => {
+    const failure = new TypeError('Failed to fetch');
+    vi.stubGlobal('fetch', () => Promise.reject(failure));
+
+    const error = await fetchRsc('R/next.txt').catch((e: unknown) => e);
+
+    expect(error).toBe(failure);
+    expect((error as Error).message).toBe('Failed to fetch');
+  });
+
+  test('any other failure passes through untouched', async () => {
+    vi.stubGlobal('fetch', () => Promise.reject(new DOMException('Aborted', 'AbortError')));
+    const aborted = await fetchRsc('R/next.txt').catch((e: unknown) => e);
+
+    expect((aborted as Error).name).toBe('AbortError');
+
+    // an app's own failure (a fetch enhancer, an unserializable argument)
+    // reaches the caller as it is
+    const appError = new Error('could not serialize');
+    vi.stubGlobal('fetch', () => Promise.reject(appError));
+    const thrown = await fetchRsc('R/other.txt').catch((e: unknown) => e);
+
+    expect(thrown).toBe(appError);
+  });
+});
+
 describe('minimal/client server actions', () => {
-  test('returned elements re-render the tree and notify listeners', async () => {
+  test('returned elements re-render the tree', async () => {
     mocks.createFromFetch.mockReturnValueOnce(resolvedThenable({ App: 'A' }));
     stubFetch();
-    const listener = vi.fn();
-    track(unstable_registerCallServerElementsListener(listener));
 
     const container = document.createElement('div');
     const root = createRoot(container);
@@ -178,715 +668,327 @@ describe('minimal/client server actions', () => {
     expect(container.textContent).toBe('A');
 
     // A server action returns an updated slot and a return value.
-    mocks.createFromFetch.mockResolvedValueOnce({ _value: 'result', App: 'B' });
+    mocks.createFromFetch.mockResolvedValueOnce({
+      _value: 'result',
+      _buildId: 'build',
+      [ETAGS_ID]: { App: 'v' },
+      App: 'B',
+    });
     let value: unknown;
     await act(async () => {
-      value = await unstable_callServerRsc('actions#do', []);
+      value = await callServerRsc('actions#do', []);
     });
 
     expect(value).toBe('result');
     expect(container.textContent).toBe('B');
-    expect(listener).toHaveBeenCalledWith({ App: 'B' });
+    expect(getDefaultRootStore()?.etags).toEqual({ App: 'v' });
 
     act(() => root.unmount());
   });
 
   test('a server action returning elements throws when no Root is mounted', async () => {
     // The merge must fail loudly (not silently drop) when there is no
-    // `SET_ELEMENTS` bridge, so timing/wiring bugs surface.
+    // default Root bridge, so timing/wiring bugs surface.
     mocks.createFromFetch.mockResolvedValueOnce({ _value: 'v', foo: 'FOO' });
     stubFetch();
 
-    await expect(unstable_callServerRsc('actions#do', [])).rejects.toThrow(
-      'Missing Root',
+    await expect(callServerRsc('actions#do', [])).rejects.toThrow(
+      'Server function returned elements without a mounted Root component',
     );
   });
 
-  test('a server action from a consumed prefetched tree updates the active Root', async () => {
-    // The old per-Root store rebound a prefetched tree's actions to the
-    // consuming store; with a single store, the action must still update the
-    // mounted Root.
-    let callServer: CallServer | undefined;
-    mocks.createFromFetch.mockImplementation((_responsePromise, options) => {
-      callServer ??= options?.callServer;
-      return resolvedThenable({ App: 'prefetched' });
+  test('a value-only action needs no Root, whatever reserved keys it carries', async () => {
+    mocks.createFromFetch.mockResolvedValueOnce({
+      _value: 'v',
+      _buildId: 'build',
     });
     stubFetch();
-    void unstable_prefetchRsc('R/page.txt', undefined);
 
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/page.txt">
-          <Suspense fallback={null}>
-            <Slot id="App" />
-          </Suspense>
-        </Root>,
-      );
+    await expect(callServerRsc('actions#do', [])).resolves.toBe('v');
+  });
+
+  test('a call whose only argument is a URLSearchParams is posted', async () => {
+    mocks.createFromFetch.mockResolvedValueOnce({ _value: 'v' });
+    const fetchMock = vi.fn(async (..._args: Parameters<typeof fetch>) => {
+      return new Response('{}');
     });
-    expect(container.textContent).toBe('prefetched');
+    vi.stubGlobal('fetch', fetchMock);
+    const args = [new URLSearchParams({ user: 'alice' })];
 
-    mocks.createFromFetch.mockResolvedValueOnce({
-      _value: 'ok',
-      App: 'updated',
+    await callServerRsc('actions#do', args);
+
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(String(url)).not.toContain('alice');
+    expect(init?.method).toBe('POST');
+    expect(mocks.encodeReply.mock.calls[0]![0]).toBe(args);
+  });
+
+  test('an action response targets its request-time Root', async () => {
+    let resolveAction: (value: Record<string, unknown>) => void = () => {};
+    mocks.createFromFetch.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveAction = resolve;
+      }),
+    );
+    stubFetch();
+    const firstSetElements = vi.fn();
+    const secondSetElements = vi.fn();
+    const unregisterFirst = registerRootStore({
+      setElements: firstSetElements,
+      etags: { App: 'first' },
+      rscEnhancers: [],
+      fetchRsc: vi.fn(),
     });
-    let value: unknown;
-    await act(async () => {
-      value = await callServer!('actions#do', []);
+
+    const action = callServerRsc('actions#do', []);
+    const unregisterSecond = registerRootStore({
+      setElements: secondSetElements,
+      etags: { App: 'second' },
+      rscEnhancers: [],
+      fetchRsc: vi.fn(),
+    });
+    resolveAction({ _value: 'result', App: 'updated' });
+
+    try {
+      await expect(action).resolves.toBe('result');
+      expect(firstSetElements).toHaveBeenCalledOnce();
+      expect(secondSetElements).not.toHaveBeenCalled();
+    } finally {
+      unregisterSecond();
+      unregisterFirst();
+    }
+  });
+
+  test('an action response is not retargeted after its Root unmounts', async () => {
+    let resolveAction: (value: Record<string, unknown>) => void = () => {};
+    mocks.createFromFetch.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveAction = resolve;
+      }),
+    );
+    stubFetch();
+    const firstSetElements = vi.fn();
+    const secondSetElements = vi.fn();
+    const unregisterFirst = registerRootStore({
+      setElements: firstSetElements,
+      etags: { App: 'first' },
+      rscEnhancers: [],
+      fetchRsc: vi.fn(),
     });
 
-    expect(value).toBe('ok');
-    expect(container.textContent).toBe('updated');
+    const action = callServerRsc('actions#do', []);
+    unregisterFirst();
+    const unregisterSecond = registerRootStore({
+      setElements: secondSetElements,
+      etags: { App: 'second' },
+      rscEnhancers: [],
+      fetchRsc: vi.fn(),
+    });
+    resolveAction({ _value: 'result', App: 'updated' });
 
-    act(() => root.unmount());
+    try {
+      await expect(action).resolves.toBe('result');
+      expect(firstSetElements).toHaveBeenCalledOnce();
+      expect(secondSetElements).not.toHaveBeenCalled();
+    } finally {
+      unregisterSecond();
+    }
+  });
+
+  test('HMR clears cached etags from every mounted Root', () => {
+    const first = {
+      setElements: vi.fn(),
+      etags: { App: 'first' },
+      rscEnhancers: [],
+      fetchRsc: vi.fn(),
+    };
+    const second = {
+      setElements: vi.fn(),
+      etags: { App: 'second' },
+      rscEnhancers: [],
+      fetchRsc: vi.fn(),
+    };
+    const unregisterFirst = registerRootStore(first);
+    const unregisterSecond = registerRootStore(second);
+
+    try {
+      clearRootCachedEtags();
+      expect(first.etags).toEqual({});
+      expect(second.etags).toEqual({});
+    } finally {
+      unregisterSecond();
+      unregisterFirst();
+    }
+  });
+
+  test('a descendant mount effect can call a server action', async () => {
+    mocks.createFromFetch
+      .mockResolvedValueOnce({ _value: null })
+      .mockResolvedValueOnce({ _value: 'result', App: 'updated' });
+    stubFetch();
+    let action: Promise<unknown> | undefined;
+    const ActionOnMount = () => {
+      useEffect(() => {
+        action = callServerRsc('actions#do', []);
+        void action.catch(() => {});
+      }, []);
+      return null;
+    };
+    const root = createRoot(document.createElement('div'));
+
+    try {
+      await act(async () => {
+        root.render(
+          <Root>
+            <ActionOnMount />
+          </Root>,
+        );
+      });
+      await expect(action).resolves.toBe('result');
+    } finally {
+      act(() => root.unmount());
+    }
   });
 });
 
 describe('minimal/client build id mismatch', () => {
-  test('a stale build id triggers the provided handler', async () => {
+  test('a stale build id rejects', async () => {
     vi.stubEnv('WAKU_BUILD_ID', 'build-1');
     mocks.createFromFetch.mockResolvedValueOnce({
       _value: null,
       _buildId: 'build-2',
     });
     stubFetch();
-    const onBuildIdMismatch = vi.fn();
 
-    await unstable_fetchRsc('R/x.txt', undefined, { onBuildIdMismatch });
-    await wait();
+    const error = await fetchRsc('R/z.txt').catch((e: unknown) => e);
 
-    expect(onBuildIdMismatch).toHaveBeenCalledTimes(1);
+    expect(shouldReloadForBuildIdMismatch(error)).toBe(true);
   });
 
-  test('a matching build id does not trigger the handler', async () => {
+  test("a Root's initial fetch reloads on a stale build id", async () => {
+    vi.stubEnv('WAKU_BUILD_ID', 'build-1');
+    mocks.createFromFetch.mockResolvedValueOnce({
+      _value: null,
+      _buildId: 'build-2',
+    });
+    stubFetch();
+    const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+    const root = createRoot(document.createElement('div'));
+    try {
+      await act(async () => {
+        root.render(
+          <Root>
+            <Slot id="App" />
+          </Root>,
+        );
+        await wait();
+      });
+
+      expect(reload).toHaveBeenCalledOnce();
+    } finally {
+      act(() => root.unmount());
+      reload.mockRestore();
+    }
+  });
+
+  test('a server function call reloads on a stale build id', async () => {
+    vi.stubEnv('WAKU_BUILD_ID', 'build-1');
+    mocks.createFromFetch.mockResolvedValueOnce({
+      _value: null,
+      _buildId: 'build-2',
+    });
+    stubFetch();
+    const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+    try {
+      void callServerRsc('file#action', []);
+      await wait();
+
+      expect(reload).toHaveBeenCalledOnce();
+    } finally {
+      reload.mockRestore();
+    }
+  });
+
+  test('a stale build id reloads once for a build and then rejects', async () => {
+    vi.stubEnv('WAKU_BUILD_ID', 'build-1');
+    mocks.createFromFetch.mockResolvedValue({
+      _value: null,
+      _buildId: 'build-0',
+    });
+    stubFetch();
+    const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+    try {
+      void callServerRsc('file#action', []);
+      await wait();
+      const error = await callServerRsc('file#action', []).catch((e: unknown) => e);
+
+      expect(reload).toHaveBeenCalledOnce();
+      expect(error).toEqual(createBuildIdMismatchForTest());
+
+      vi.stubEnv('WAKU_BUILD_ID', 'build-2');
+      void callServerRsc('file#action', []);
+      await wait();
+
+      expect(reload).toHaveBeenCalledTimes(2);
+    } finally {
+      reload.mockRestore();
+    }
+  });
+
+  test('a build that has reloaded stays reloaded after another build reloads', () => {
+    const error = createBuildIdMismatchForTest();
+
+    vi.stubEnv('WAKU_BUILD_ID', 'build-1');
+    expect(shouldReloadForBuildIdMismatch(error)).toBe(true);
+    vi.stubEnv('WAKU_BUILD_ID', 'build-2');
+    expect(shouldReloadForBuildIdMismatch(error)).toBe(true);
+    vi.stubEnv('WAKU_BUILD_ID', 'build-1');
+    expect(shouldReloadForBuildIdMismatch(error)).toBe(false);
+  });
+
+  test('a decision that is not limited to once counts as the reload of its build', async () => {
+    vi.stubEnv('WAKU_BUILD_ID', 'build-1');
+    const error = createBuildIdMismatchForTest();
+
+    expect(shouldReloadForBuildIdMismatch(error, true)).toBe(true);
+    expect(shouldReloadForBuildIdMismatch(error, true)).toBe(true);
+    expect(shouldReloadForBuildIdMismatch(error)).toBe(false);
+  });
+
+  test('a stale build id reloads every time without sessionStorage', async () => {
+    vi.stubEnv('WAKU_BUILD_ID', 'build-1');
+    mocks.createFromFetch.mockResolvedValue({
+      _value: null,
+      _buildId: 'build-0',
+    });
+    stubFetch();
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => {
+        throw new Error('sessionStorage is disabled');
+      },
+    });
+    const reload = vi.spyOn(window.location, 'reload').mockImplementation(() => {});
+    try {
+      void callServerRsc('file#action', []);
+      await wait();
+      void callServerRsc('file#action', []);
+      await wait();
+
+      expect(reload).toHaveBeenCalledTimes(2);
+    } finally {
+      reload.mockRestore();
+    }
+  });
+
+  test('a matching build id resolves', async () => {
     vi.stubEnv('WAKU_BUILD_ID', 'build-1');
     mocks.createFromFetch.mockResolvedValueOnce({
       _value: null,
       _buildId: 'build-1',
     });
     stubFetch();
-    const onBuildIdMismatch = vi.fn();
 
-    await unstable_fetchRsc('R/y.txt', undefined, { onBuildIdMismatch });
-    await wait();
-
-    expect(onBuildIdMismatch).not.toHaveBeenCalled();
-  });
-});
-
-describe('minimal/client input transformer', () => {
-  // Consumed by waku-jotai to inject atom values into rscParams.
-  test('a registered transformer rewrites the fetch input', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async () => new Response('{}'));
-    track(unstable_registerFetchEnhancer(() => fetchMock));
-    const transform = vi.fn(
-      (_rscPath: string, _rscParams: unknown, prefetchOnly: boolean) =>
-        ['R/rewritten.txt', { x: 1 }, prefetchOnly] as const,
-    );
-    track(unstable_registerFetchRscInputTransformer(transform));
-
-    await unstable_fetchRsc('R/original.txt', undefined);
-
-    expect(transform).toHaveBeenCalledWith('R/original.txt', undefined, false);
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('rewritten');
-  });
-});
-
-describe('minimal/client eager merge', () => {
-  test('keeps a slot that b introduces but a never had', async () => {
-    // Cached a: a slot resolved eagerly + a slot resolved lazily. No `extra`.
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ _value: null, cached: 'C', dynamic: 'D1' }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    let mountExtra: () => void = () => {};
-    const Probe = () => {
-      refetch = useRefetch();
-      const [extra, setExtra] = useState(false);
-      mountExtra = () => setExtra(true);
-      return extra ? <Slot id="extra" /> : null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Suspense fallback={null}>
-            <Slot id="cached" />
-            <Slot id="dynamic" />
-            <Probe />
-          </Suspense>
-        </Root>,
-      );
-    });
-    expect(container.textContent).toBe('CD1');
-
-    // Optimistic refetch: b refreshes the lazy slot AND introduces `extra`, a
-    // key the eager merge must not drop (e.g. a redirect target's slot).
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ dynamic: 'D2', extra: 'X' }),
-    );
-    const unstable_isEager = (key: string) => key === 'cached';
-    await act(async () => {
-      await refetch!('R/next.txt', undefined, {
-        unstable_swr: { pin: unstable_isEager },
-      });
-    });
-    await act(async () => {
-      mountExtra();
-    });
-
-    // cached slot from a, dynamic streamed fresh, and the brand-new `extra`
-    expect(container.textContent).toBe('CD2X');
-
-    act(() => root.unmount());
-  });
-
-  test('a slot only b introduces is mountable as soon as refetch resolves', async () => {
-    // The router's redirect reconcile switches the route in the refetch
-    // continuation, rendering a slot only the response carries. The elements
-    // state must already contain it by then (commit-2 before resolution).
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ _value: null, cached: 'C' }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    let mountExtra: () => void = () => {};
-    const Probe = () => {
-      refetch = useRefetch();
-      const [extra, setExtra] = useState(false);
-      mountExtra = () => setExtra(true);
-      return extra ? <Slot id="extra" /> : null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Suspense fallback={null}>
-            <Slot id="cached" />
-            <Probe />
-          </Suspense>
-        </Root>,
-      );
-    });
-    expect(container.textContent).toBe('C');
-
-    mocks.createFromFetch.mockReturnValueOnce(resolvedThenable({ extra: 'X' }));
-    await act(async () => {
-      await refetch!('R/next.txt', undefined, {
-        unstable_swr: { pin: (key) => key === 'cached' },
-      }).then(() => {
-        // synchronously in the continuation, like the redirect handler
-        mountExtra();
-      });
-    });
-
-    expect(container.textContent).toBe('CX');
-
-    act(() => root.unmount());
-  });
-
-  test('serves an isSwr key from a even when b has a fresh value', async () => {
-    // isSwr pins the slot to its cached value from `a` (the eager merge);
-    // only non-isSwr holes stream from `b`. Separate Suspense boundaries let
-    // us observe the pinned eager value while the hole streams.
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ _value: null, eager: 'A1', hole: 'H1' }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    const Probe = () => {
-      refetch = useRefetch();
-      return null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Suspense fallback={null}>
-            <Slot id="eager" />
-          </Suspense>
-          <Suspense fallback={<span>L</span>}>
-            <Slot id="hole" />
-          </Suspense>
-          <Probe />
-        </Root>,
-      );
-    });
-    expect(container.textContent).toBe('A1H1');
-
-    // b refreshes BOTH keys; defer it to observe the stale-then-swap.
-    let resolveB: (value: Record<string, unknown>) => void = () => {};
-    mocks.createFromFetch.mockReturnValueOnce(
-      new Promise<Record<string, unknown>>((resolve) => {
-        resolveB = resolve;
-      }),
-    );
-    const isSwr = (key: string) => key === 'eager';
-    await act(async () => {
-      void refetch!('R/next.txt', undefined, { unstable_swr: { pin: isSwr } });
-    });
-
-    // eager shows its cached A1 instantly; the hole suspends.
-    expect(container.textContent).toBe('A1L');
-
-    await act(async () => {
-      resolveB({ eager: 'A2', hole: 'H2' });
-      await wait();
-    });
-
-    // the eager key stays A1 (pinned to a); the hole streams b's H2.
-    expect(container.textContent).toBe('A1H2');
-
-    act(() => root.unmount());
-  });
-
-  test('skips the second commit when b introduces no new keys', async () => {
-    // The common case: every response key was already delivered by the eager
-    // merge, so commit-2 bails out (same promise, same map) and nothing is
-    // re-rendered through a second commit.
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ _value: null, eager: 'A1', hole: 'H1' }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    let elementsPromise: Promise<Record<string, unknown>> | undefined;
-    const Probe = () => {
-      refetch = useRefetch();
-      elementsPromise = useElementsPromise_UNSTABLE();
-      return null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Probe />
-        </Root>,
-      );
-    });
-
-    let resolveB: (value: Record<string, unknown>) => void = () => {};
-    mocks.createFromFetch.mockReturnValueOnce(
-      new Promise<Record<string, unknown>>((resolve) => {
-        resolveB = resolve;
-      }),
-    );
-    let refetched: Promise<unknown> | undefined;
-    await act(async () => {
-      refetched = refetch!('R/next.txt', undefined, {
-        unstable_swr: { pin: (key) => key === 'eager' },
-      });
-    });
-    const midPromise = elementsPromise!;
-    const midElements = await midPromise;
-    const holeThenable = midElements.hole;
-
-    await act(async () => {
-      resolveB({ eager: 'A2', hole: 'H2' });
-      await refetched;
-    });
-
-    expect(elementsPromise).toBe(midPromise);
-    const finalElements = await elementsPromise!;
-    expect(finalElements).toBe(midElements);
-    expect(finalElements.hole).toBe(holeThenable);
-    expect(finalElements.eager).toBe('A1');
-    await expect(finalElements.hole).resolves.toBe('H2');
-
-    act(() => root.unmount());
-  });
-
-  test('merges new keys even while the previous elements are still streaming', async () => {
-    // The response can resolve before the previous elements do. The second
-    // commit cannot inspect a pending state synchronously, so it chains on
-    // it instead; this is safe because a pending state has never rendered.
-    let resolveInitial: (value: Record<string, unknown>) => void = () => {};
-    mocks.createFromFetch.mockReturnValueOnce(
-      new Promise<Record<string, unknown>>((resolve) => {
-        resolveInitial = resolve;
-      }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    let elementsPromise: Promise<Record<string, unknown>> | undefined;
-    const Probe = () => {
-      refetch = useRefetch();
-      elementsPromise = useElementsPromise_UNSTABLE();
-      return null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Suspense fallback={null}>
-            <Slot id="eager" />
-            <Slot id="hole" />
-          </Suspense>
-          <Probe />
-        </Root>,
-      );
-    });
-
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ eager: 'A2', hole: 'H2', extra: 'X' }),
-    );
-    let refetched: unknown;
-    await act(async () => {
-      refetched = await refetch!('R/next.txt', undefined, {
-        unstable_swr: { pin: (key) => key === 'eager' },
-      });
-    });
-    expect(refetched).toEqual({ eager: 'A2', hole: 'H2', extra: 'X' });
-
-    await act(async () => {
-      resolveInitial({ _value: null, eager: 'A1', hole: 'H1' });
-    });
-
-    expect(container.textContent).toBe('A1H2');
-    const finalElements = await elementsPromise!;
-    expect(finalElements.eager).toBe('A1');
-    expect(finalElements.extra).toBe('X');
-    await expect(finalElements.hole).resolves.toBe('H2');
-
-    act(() => root.unmount());
-  });
-
-  test('an overlapping key falls back to the base when the response omits it', async () => {
-    // The base's etag is what rides the request for keys the base holds, so
-    // an omission proves the base copy current: the fallback must serve the
-    // base copy, not a possibly older live one.
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ _value: null, eager: 'A1', shared: 'LIVE' }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    let elementsPromise: Promise<Record<string, unknown>> | undefined;
-    const Probe = () => {
-      refetch = useRefetch();
-      elementsPromise = useElementsPromise_UNSTABLE();
-      return null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Suspense fallback={null}>
-            <Slot id="eager" />
-            <Slot id="shared" />
-          </Suspense>
-          <Probe />
-        </Root>,
-      );
-    });
-    expect(container.textContent).toBe('A1LIVE');
-
-    mocks.createFromFetch.mockReturnValueOnce(resolvedThenable({}));
-    await act(async () => {
-      await refetch!('R/next.txt', undefined, {
-        unstable_swr: {
-          pin: (key) => key === 'eager',
-          base: { shared: 'BASE' },
-        },
-      });
-    });
-
-    expect(container.textContent).toBe('A1BASE');
-    const finalElements = await elementsPromise!;
-    await expect(finalElements.shared).resolves.toBe('BASE');
-
-    act(() => root.unmount());
-  });
-
-  test('a superseded refetch does not commit onto the newer state', async () => {
-    // If another refetch commits between the eager merge and the response,
-    // the stale response's second commit must leave the newer state as is:
-    // grafting onto it would re-render it and plant stale keys.
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ _value: null, eager: 'A1', hole: 'H1' }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    let elementsPromise: Promise<Record<string, unknown>> | undefined;
-    const Probe = () => {
-      refetch = useRefetch();
-      elementsPromise = useElementsPromise_UNSTABLE();
-      return null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Probe />
-        </Root>,
-      );
-    });
-
-    let resolveB1: (value: Record<string, unknown>) => void = () => {};
-    mocks.createFromFetch.mockReturnValueOnce(
-      new Promise<Record<string, unknown>>((resolve) => {
-        resolveB1 = resolve;
-      }),
-    );
-    let refetched1: Promise<unknown> | undefined;
-    await act(async () => {
-      refetched1 = refetch!('R/first.txt', undefined, {
-        unstable_swr: { pin: (key) => key === 'eager' },
-      });
-    });
-
-    let resolveB2: (value: Record<string, unknown>) => void = () => {};
-    mocks.createFromFetch.mockReturnValueOnce(
-      new Promise<Record<string, unknown>>((resolve) => {
-        resolveB2 = resolve;
-      }),
-    );
-    let refetched2: Promise<unknown> | undefined;
-    await act(async () => {
-      refetched2 = refetch!('R/second.txt', undefined, {
-        unstable_swr: { pin: (key) => key === 'eager' },
-      });
-    });
-    const midPromise = elementsPromise!;
-
-    // the superseded response resolves with a key the state has never seen
-    await act(async () => {
-      resolveB1({ hole: 'H1x', stale: 'S' });
-      await refetched1;
-    });
-    expect(elementsPromise).toBe(midPromise);
-    const midElements = await elementsPromise!;
-    expect('stale' in midElements).toBe(false);
-
-    await act(async () => {
-      resolveB2({ hole: 'H2', fresh: 'F' });
-      await refetched2;
-    });
-    const finalElements = await elementsPromise!;
-    expect('stale' in finalElements).toBe(false);
-    expect(finalElements.fresh).toBe('F');
-    await expect(finalElements.hole).resolves.toBe('H2');
-
-    act(() => root.unmount());
-  });
-
-  test('merges keys only b introduces in a second commit', async () => {
-    // The rare case (e.g. a rerendered route's elements): commit-2 adds the
-    // new keys while every already-delivered key keeps its exact value.
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ _value: null, eager: 'A1', hole: 'H1' }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    let elementsPromise: Promise<Record<string, unknown>> | undefined;
-    const Probe = () => {
-      refetch = useRefetch();
-      elementsPromise = useElementsPromise_UNSTABLE();
-      return null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Probe />
-        </Root>,
-      );
-    });
-
-    let resolveB: (value: Record<string, unknown>) => void = () => {};
-    mocks.createFromFetch.mockReturnValueOnce(
-      new Promise<Record<string, unknown>>((resolve) => {
-        resolveB = resolve;
-      }),
-    );
-    let refetched: Promise<unknown> | undefined;
-    await act(async () => {
-      refetched = refetch!('R/next.txt', undefined, {
-        unstable_swr: { pin: (key) => key === 'eager' },
-      });
-    });
-    const midElements = await elementsPromise!;
-    const holeThenable = midElements.hole;
-
-    await act(async () => {
-      resolveB({ eager: 'A2', hole: 'H2', extra: 'X' });
-      await refetched;
-    });
-    const finalElements = await elementsPromise!;
-
-    expect(finalElements).not.toBe(midElements);
-    expect(finalElements.hole).toBe(holeThenable);
-    expect(finalElements.eager).toBe('A1');
-    expect(finalElements.extra).toBe('X');
-    expect('extra' in midElements).toBe(false);
-    await expect(finalElements.hole).resolves.toBe('H2');
-
-    act(() => root.unmount());
-  });
-
-  test('a base serves pinned keys and falls back for keys the response omits', async () => {
-    // A base (e.g. a stored prefetched response) joins the merge like extra
-    // previous elements: immutable keys pin immediately, the rest become
-    // holes on the response and fall back to the base value only when the
-    // server omits the key, which the etag protocol guarantees means
-    // unchanged.
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ _value: null, cached: 'C', dynamic: 'D1' }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    let mountExtra: () => void = () => {};
-    const Probe = () => {
-      refetch = useRefetch();
-      const [extra, setExtra] = useState(false);
-      mountExtra = () => setExtra(true);
-      return extra ? (
-        <>
-          <Suspense fallback={<span>[S]</span>}>
-            <Slot id="shell" />
-          </Suspense>
-          <Suspense fallback={<span>[K]</span>}>
-            <Slot id="kept" />
-          </Suspense>
-          <Suspense fallback={<span>[L]</span>}>
-            <Slot id="lazy" />
-          </Suspense>
-        </>
-      ) : null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Suspense fallback={null}>
-            <Slot id="cached" />
-          </Suspense>
-          <Suspense fallback={<span>[D]</span>}>
-            <Slot id="dynamic" />
-          </Suspense>
-          <Probe />
-        </Root>,
-      );
-    });
-    expect(container.textContent).toBe('CD1');
-
-    let resolveB: (value: Record<string, unknown>) => void = () => {};
-    mocks.createFromFetch.mockReturnValueOnce(
-      new Promise<Record<string, unknown>>((resolve) => {
-        resolveB = resolve;
-      }),
-    );
-    let refetched: Promise<unknown> | undefined;
-    await act(async () => {
-      refetched = refetch!('R/next.txt', undefined, {
-        unstable_swr: {
-          // the pin predicate governs previous elements only: shell pins
-          // because the base proves it immutable, not because of this
-          pin: (key) => key === 'cached',
-          base: {
-            cached: 'STALE',
-            shell: 'S',
-            [`${ETAG_ID_PREFIX}shell`]: IMMUTABLE_ETAG,
-            kept: 'K',
-            lazy: 'STALE',
-          },
-        },
-      });
-      mountExtra();
-    });
-    // pinned: cached from prev (not the base), shell from the base;
-    // holes: dynamic, kept and lazy suspend on the response
-    expect(container.textContent).toBe('C[D]S[K][L]');
-
-    await act(async () => {
-      resolveB({ dynamic: 'D2', lazy: 'L' });
-      await refetched;
-    });
-    // the response wins where it has the key; the base fills the omission
-    expect(container.textContent).toBe('CD2SKL');
-    expect(mocks.createFromFetch).toHaveBeenCalledTimes(2);
-
-    act(() => root.unmount());
-  });
-
-  test('an isSwr refetch works with decode promises whose then() returns undefined', async () => {
-    // react-server-dom decode promises are flight Chunks: then() registers
-    // callbacks but returns undefined, so they must never be chained directly.
-    const chunkLike = <T,>(value: T): Promise<T> => {
-      const p = Promise.resolve(value);
-      return {
-        then: (f: (v: T) => unknown, r?: (e: unknown) => unknown) => {
-          void p.then(f, r);
-        },
-      } as unknown as Promise<T>;
-    };
-    mocks.createFromFetch.mockReturnValueOnce(
-      chunkLike({ _value: null, cached: 'C' }),
-    );
-    stubFetch();
-
-    let refetch: ReturnType<typeof useRefetch> | undefined;
-    let mountExtra: () => void = () => {};
-    const Probe = () => {
-      refetch = useRefetch();
-      const [extra, setExtra] = useState(false);
-      mountExtra = () => setExtra(true);
-      return extra ? <Slot id="extra" /> : null;
-    };
-
-    const container = document.createElement('div');
-    const root = createRoot(container);
-    await act(async () => {
-      root.render(
-        <Root initialRscPath="R/app.txt">
-          <Suspense fallback={null}>
-            <Slot id="cached" />
-            <Probe />
-          </Suspense>
-        </Root>,
-      );
-    });
-    expect(container.textContent).toBe('C');
-
-    mocks.createFromFetch.mockReturnValueOnce(chunkLike({ extra: 'X' }));
-    await act(async () => {
-      await refetch!('R/next.txt', undefined, {
-        unstable_swr: { pin: (key) => key === 'cached' },
-      }).then(() => {
-        mountExtra();
-      });
-    });
-
-    expect(container.textContent).toBe('CX');
-
-    act(() => root.unmount());
+    await expect(fetchRsc('R/y.txt')).resolves.toBeDefined();
   });
 });
 
@@ -894,13 +996,16 @@ describe('minimal/client refetch scenarios', () => {
   // No-router scenario tests for refetch's merge behavior.
   const mount = async (
     initial: Record<string, unknown>,
-    ui: (refetchRef: { current?: ReturnType<typeof useRefetch> }) => ReactNode,
+    ui: (refetchRef: { current?: Refetch }) => ReactNode,
   ) => {
     mocks.createFromFetch.mockReturnValueOnce(resolvedThenable(initial));
     stubFetch();
-    const refetchRef: { current?: ReturnType<typeof useRefetch> } = {};
+    const refetchRef: { current?: Refetch } = {};
     const Probe = () => {
-      refetchRef.current = useRefetch();
+      const refetch = useRefetch();
+      useEffect(() => {
+        refetchRef.current = refetch;
+      });
       return null;
     };
     const container = document.createElement('div');
@@ -935,7 +1040,7 @@ describe('minimal/client refetch scenarios', () => {
       }),
     );
     await act(async () => {
-      void view.refetch()('R/next.txt', undefined, {});
+      void view.refetch()('R/next.txt');
     });
     expect(view.container.textContent).toBe('loading');
 
@@ -948,55 +1053,72 @@ describe('minimal/client refetch scenarios', () => {
     view.unmount();
   });
 
-  test('prefetched elements are adopted as the data source without fetching', async () => {
-    const view = await mount({ _value: null, page: 'P1' }, () => (
-      <Suspense fallback={null}>
-        <Slot id="page" />
+  test('a merge that fails while an earlier one waits is not left unhandled', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    const view = await mount({ main: 'M1' }, () => (
+      <Suspense fallback={<span>loading</span>}>
+        <Slot id="main" />
       </Suspense>
     ));
-    expect(view.container.textContent).toBe('P1');
+    const first = Promise.withResolvers<Record<string, unknown>>();
 
-    mocks.createFromFetch.mockClear();
     await act(async () => {
-      await view.refetch()('R/done.txt', undefined, {
-        unstable_prefetched: { _value: null, page: 'P2' },
-      });
+      mocks.createFromFetch.mockReturnValueOnce(first.promise);
+      mocks.createFromFetch.mockReturnValueOnce(Promise.reject(new Error('offline')));
+      void view.refetch()('R/first.txt');
+      void view.refetch()('R/second.txt');
     });
-    expect(view.container.textContent).toBe('P2');
-    expect(mocks.createFromFetch).not.toHaveBeenCalled();
+    await wait();
+    process.off('unhandledRejection', unhandled);
 
+    expect(unhandled).not.toHaveBeenCalled();
+    await act(async () => {
+      first.resolve({ main: 'M2' });
+      await wait();
+    });
     view.unmount();
   });
 
-  test('adopting prefetched elements re-checks the build id', async () => {
-    vi.stubEnv('WAKU_BUILD_ID', 'build-1');
-    const view = await mount(
-      { _value: null, page: 'P1', _buildId: 'build-1' },
-      () => (
-        <Suspense fallback={null}>
-          <Slot id="page" />
-        </Suspense>
-      ),
-    );
-    const onBuildIdMismatch = vi.fn();
-    await act(async () => {
-      await view.refetch()('R/done.txt', undefined, {
-        unstable_prefetched: { _value: null, page: 'P2', _buildId: 'build-2' },
-        onBuildIdMismatch,
-      });
-      await wait();
-    });
-    expect(onBuildIdMismatch).toHaveBeenCalledTimes(1);
-    view.unmount();
+  // createFromFetch says it returns a promise, but hands back a pending
+  // thenable whose `then` returns nothing
+  const pendingThenable = (value: Record<string, unknown>) => {
+    const resolvers: ((v: Record<string, unknown>) => void)[] = [];
+    return {
+      thenable: {
+        then(resolve: (v: Record<string, unknown>) => void) {
+          resolvers.push(resolve);
+        },
+      } as unknown as Promise<Record<string, unknown>>,
+      settle: () => resolvers.forEach((resolve) => resolve(value)),
+    };
+  };
+
+  test('a decoded payload comes back chainable, not as react gave it', async () => {
+    const { thenable, settle } = pendingThenable({ _value: null, page: 'P2' });
+    mocks.createFromFetch.mockReturnValue(thenable);
+    stubFetch();
+
+    // a thenable would return undefined from then, so this would throw
+    const chained = fetchRsc('R/next.txt')
+      .then((elements) => elements)
+      .finally(() => {});
+    await wait();
+    settle();
+
+    await expect(chained).resolves.toMatchObject({ page: 'P2' });
   });
 
   test('new key: a slot b introduces suspends, then shows b', async () => {
     let mountExtra = () => {};
     const view = await mount({ _value: null, main: 'M1' }, (ref) => {
       const Holder = () => {
-        ref.current = useRefetch();
+        const refetch = useRefetch();
         const [extra, setExtra] = useState(false);
-        mountExtra = () => setExtra(true);
+        useEffect(() => {
+          ref.current = refetch;
+          mountExtra = () => setExtra(true);
+        });
         return extra ? (
           <Suspense fallback={<span>loading</span>}>
             <Slot id="extra" />
@@ -1014,7 +1136,7 @@ describe('minimal/client refetch scenarios', () => {
       }),
     );
     await act(async () => {
-      void view.refetch()('R/next.txt', undefined, {});
+      void view.refetch()('R/next.txt');
     });
     await act(async () => {
       mountExtra();
@@ -1032,23 +1154,18 @@ describe('minimal/client refetch scenarios', () => {
   });
 
   test('hold on omit: keeps a slot a had when b omits it', async () => {
-    const view = await mount(
-      { _value: null, kept: 'K1', changed: 'C1' },
-      () => (
-        <Suspense fallback={null}>
-          <Slot id="kept" />
-          <Slot id="changed" />
-        </Suspense>
-      ),
-    );
+    const view = await mount({ _value: null, kept: 'K1', changed: 'C1' }, () => (
+      <Suspense fallback={null}>
+        <Slot id="kept" />
+        <Slot id="changed" />
+      </Suspense>
+    ));
     expect(view.container.textContent).toBe('K1C1');
 
     // b omits `kept` and refreshes `changed`.
-    mocks.createFromFetch.mockReturnValueOnce(
-      resolvedThenable({ changed: 'C2' }),
-    );
+    mocks.createFromFetch.mockReturnValueOnce(resolvedThenable({ changed: 'C2' }));
     await act(async () => {
-      await view.refetch()('R/next.txt', undefined, {});
+      await view.refetch()('R/next.txt');
     });
     // `kept` holds its old value (b omitted it); `changed` swaps to C2.
     expect(view.container.textContent).toBe('K1C2');

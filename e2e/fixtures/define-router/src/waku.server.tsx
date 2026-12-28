@@ -1,11 +1,24 @@
 import type { ReactNode } from 'react';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 // NOTE: I think we need one spec to use non-default adapter
 import adapter from 'waku/adapters/node';
-import { Children, Slot } from 'waku/minimal/client';
-import { unstable_defineRouter as defineRouter } from 'waku/router/server';
+import { Children_UNSTABLE as Children, Slot_UNSTABLE as Slot } from 'waku/minimal/client';
+import { unstable_cancelRender as cancelRender } from 'waku/minimal/server';
+import { Link, Slice } from 'waku/router/client';
+import {
+  unstable_defineRouter as defineRouter,
+  getRequest,
+  unstable_parseRouterRequest as parseRouterRequest,
+  requestNotFound,
+  requestRedirect,
+  requestRefresh,
+} from 'waku/router/server';
+import { NavButton } from './components/nav-button.js';
+import { SearchPage } from './components/search-page.js';
 import { Slice001 } from './components/slice001.js';
 import { Slice002 } from './components/slice002.js';
+import { fooRoute } from './lib/routes.js';
 import Bar1Page from './routes/bar1/page.js';
 import Bar2Page from './routes/bar2/page.js';
 import Baz1Page from './routes/baz1/page.js';
@@ -14,8 +27,15 @@ import FooPage from './routes/foo/page.js';
 import Layout from './routes/layout.js';
 import Page from './routes/page.js';
 
-const STATIC_PATHS = ['/', '/foo', '/baz2'];
-const STATIC_PAGES = ['/', '/foo', '/bar2', '/baz2'];
+const STATIC_PAGES = [
+  '/',
+  '/foo',
+  '/bar2',
+  '/baz2',
+  '/static-lazy',
+  '/no-ssr-search-static',
+  '/server-search-static',
+];
 const PATH_PAGE: Record<string, ReactNode> = {
   '/': <Page />,
   '/foo': <FooPage />,
@@ -23,142 +43,310 @@ const PATH_PAGE: Record<string, ReactNode> = {
   '/bar2': <Bar2Page />, // static page + dynamic slice
   '/baz1': <Baz1Page />, // dynamic page + lazy static slice
   '/baz2': <Baz2Page />, // static page + lazy dynamic slice
+  '/no-ssr-search': <SearchPage />,
+  '/no-ssr-search-static': <SearchPage />,
+  '/server-search': (
+    <div>
+      <Link to={fooRoute({ search: { q: 'server' } })}>Server search</Link>
+      <NavButton component={Link} to={fooRoute({ search: { q: 'composed' } })} />
+    </div>
+  ),
+  '/server-search-static': (
+    <Link to={fooRoute({ search: { q: 'static' } })}>Static server search</Link>
+  ),
+  '/static-lazy': (
+    <div>
+      <h2 data-testid="static-lazy-title">Static lazy</h2>
+      <Slice id="slice001" lazy fallback={null} />
+    </div>
+  ),
 };
 
-const router: ReturnType<typeof defineRouter> = defineRouter({
-  getConfigs: async () => [
-    ...Object.keys(PATH_PAGE).map((path) => {
+const root = {
+  immutable: true,
+  render: () => (
+    <html>
+      <head>
+        <meta charSet="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>Waku example</title>
+      </head>
+      <body>
+        <Children />
+      </body>
+    </html>
+  ),
+};
+
+const sliceSources = {
+  'slice:slice001': { immutable: true, render: () => <Slice001 /> },
+  'slice:slice002': { render: () => <Slice002 /> },
+};
+
+const requestContext = new AsyncLocalStorage<string>();
+const ContextNotFound = async () => {
+  await Promise.resolve();
+  return <h1>Scoped Not Found: {requestContext.getStore() ?? 'missing context'}</h1>;
+};
+
+const routerOptions: Parameters<typeof defineRouter>[0] = {
+  getHas404: async () => true,
+  resolve: async (path) => {
+    if (path === '/etag-redirect' || path === '/etag-not-found') {
       return {
-        type: 'route' as const,
-        pattern: `^${path}$`,
-        path: path
-          .split('/')
-          .filter(Boolean)
-          .map((name) => ({ type: 'literal', name }) as const),
-        isStatic: STATIC_PATHS.includes(path),
-        ...(path === '/' ? { slices: ['slice001'] } : {}),
-        ...(path === '/bar1' ? { slices: ['slice001'] } : {}),
-        ...(path === '/bar2' ? { slices: ['slice002'] } : {}),
-        rootElement: {
-          isStatic: true,
-          renderer: () => (
-            <html>
-              <head>
-                <title>Waku example</title>
-              </head>
-              <body>
-                <Children />
-              </body>
-            </html>
-          ),
+        elements: {
+          root,
+          route: {
+            getEtag: async () => 'gated-v1',
+            render: () => {
+              if (path === '/etag-redirect') {
+                requestRedirect('/foo');
+              } else {
+                requestNotFound();
+              }
+              cancelRender();
+            },
+          },
         },
-        routeElement: {
-          isStatic: true,
-          renderer: () => (
+      };
+    }
+    if (path === '/fragment') {
+      return {
+        elements: {
+          root,
+          route: {
+            render: () => (
+              <>
+                <h1>Client fragment</h1>
+                <Link to="#comments">Comments</Link>
+                <p id="comments">Comments section</p>
+              </>
+            ),
+          },
+        },
+      };
+    }
+    if (path === '/404') {
+      if (getRequest().headers.has('x-waku-test-cancel-404')) {
+        requestNotFound();
+        cancelRender();
+      }
+      return {
+        elements: { root, route: { render: () => <ContextNotFound /> } },
+      };
+    }
+    if (path === '/guarded-form-redirect' || path === '/guarded-form-not-found') {
+      return {
+        elements: {
+          root,
+          route: {
+            render: () => {
+              if (getRequest().method === 'POST') {
+                if (path === '/guarded-form-redirect') {
+                  requestRedirect('/foo');
+                } else {
+                  requestNotFound();
+                }
+                cancelRender();
+              }
+              return (
+                <form
+                  action={async () => {
+                    'use server';
+                    throw new Error('Guarded form action must not execute');
+                  }}
+                >
+                  <button type="submit">Submit guarded action</button>
+                </form>
+              );
+            },
+          },
+        },
+      };
+    }
+    if (path === '/interceptor-cache' || path === '/action-static') {
+      return {
+        elements: {
+          root,
+          route: {
+            immutable: path === '/action-static',
+            render: () => (
+              <>
+                <h1>{path === '/interceptor-cache' ? 'Allowed page' : 'Static action page'}</h1>
+                <Link to="/">Home</Link>
+                {path === '/action-static' && (
+                  <form
+                    action={async () => {
+                      'use server';
+                      requestRefresh();
+                      requestRedirect('/foo');
+                    }}
+                  >
+                    <button type="submit">Redirect action</button>
+                  </form>
+                )}
+              </>
+            ),
+          },
+        },
+      };
+    }
+    if (path === '/typed-redirect') {
+      requestRedirect(fooRoute({ search: { q: 'redirected' } }));
+      cancelRender();
+    }
+    if (path === '/absolute-redirect') {
+      requestRedirect(new URL('/api/hi', getRequest().url));
+      cancelRender();
+    }
+    if (path === '/api/hi') {
+      return async (req) => {
+        if (req.method === 'GET') {
+          return new Response('hello world!');
+        }
+        if (req.method === 'POST') {
+          return new Response('POST to hello world! ' + (await req.text()));
+        }
+        return new Response(null, { status: 404 });
+      };
+    }
+    if (path === '/api/hi.txt') {
+      return async () => new Response(await readFile('./private/hi.txt'));
+    }
+    if (path === '/api/empty') {
+      return async () => new Response(null, { status: 200 });
+    }
+    if (path === '/moved' || path === '/moved-hash') {
+      return {
+        elements: {
+          root,
+          route: {
+            render: () => {
+              requestRedirect(path === '/moved' ? '/foo' : '/foo#bottom');
+              return cancelRender();
+            },
+          },
+        },
+      };
+    }
+    if (!(path in PATH_PAGE)) {
+      return null;
+    }
+    return {
+      noSsr: path === '/no-ssr-search' || path === '/no-ssr-search-static',
+      elements: {
+        root,
+        route: {
+          immutable: true,
+          render: () => (
             <Slot id="layout:/">
               <Slot id={`page:${path}`} />
             </Slot>
           ),
         },
-        elements: {
-          'layout:/': {
-            isStatic: true,
-            renderer: () => (
-              <Layout>
-                <Children />
-              </Layout>
-            ),
-          },
-          [`page:${path}`]: {
-            isStatic: STATIC_PAGES.includes(path),
-            renderer: () => PATH_PAGE[path],
-          },
+        'layout:/': {
+          immutable: true,
+          render: () => (
+            <Layout>
+              <Children />
+            </Layout>
+          ),
         },
-      };
-    }),
-    {
-      type: 'api',
-      path: [
-        { type: 'literal', name: 'api' },
-        { type: 'literal', name: 'hi' },
-      ],
-      isStatic: false,
-      handler: async (req) => {
-        if (req.method === 'GET') {
-          return new Response(
-            new ReadableStream({
-              start(controller) {
-                controller.enqueue(new TextEncoder().encode('hello world!'));
-                controller.close();
-              },
-            }),
-          );
+        [`page:${path}`]: {
+          immutable: STATIC_PAGES.includes(path),
+          render: () => PATH_PAGE[path],
+        },
+        ...(path === '/' || path === '/bar1'
+          ? { 'slice:slice001': sliceSources['slice:slice001'] }
+          : {}),
+        ...(path === '/bar2' ? { 'slice:slice002': sliceSources['slice:slice002'] } : {}),
+      },
+    };
+  },
+  getBuildPaths: async () => [...Object.keys(PATH_PAGE), '/api/empty'],
+  getBuildElementIds: async () => ['slice:slice001'],
+  resolveElement: async (id) => {
+    if (id === 'slice:guarded-redirect') {
+      requestRedirect('/foo');
+    } else if (id === 'slice:guarded-not-found') {
+      requestNotFound();
+    }
+    return sliceSources[id as keyof typeof sliceSources] || null;
+  },
+};
+
+const router = defineRouter(routerOptions);
+const interceptedRouter = defineRouter({
+  ...routerOptions,
+  unstable_interceptors: [
+    (next) =>
+      requestContext.run(getRequest().headers.get('x-waku-test-context') ?? 'default', async () => {
+        const request = getRequest();
+        const route = parseRouterRequest(request);
+        if (route?.type === 'route' && route.path === '/interceptor-missing') {
+          requestNotFound();
         }
-        if (req.method === 'POST') {
-          const bodyContent = await new Response(req.body).text();
-          return new Response(
-            new ReadableStream({
-              start(controller) {
-                controller.enqueue(
-                  new TextEncoder().encode(
-                    `POST to hello world! ${bodyContent}`,
-                  ),
-                );
-                controller.close();
-              },
-            }),
-          );
+        const gate =
+          route?.type === 'route' && route.path === '/interceptor-cache'
+            ? request.headers.get('x-waku-test-gate')
+            : undefined;
+        if (gate === 'deny') {
+          requestRedirect('/foo');
         }
-        return new Response(null, {
-          status: 404,
-        });
-      },
-    },
-    {
-      type: 'api',
-      path: [
-        { type: 'literal', name: 'api' },
-        { type: 'literal', name: 'hi.txt' },
-      ],
-      isStatic: false,
-      handler: async () => {
-        const hiTxt = await readFile('./private/hi.txt');
-        return new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.enqueue(hiTxt);
-              controller.close();
-            },
-          }),
-        );
-      },
-    },
-    {
-      type: 'api',
-      path: [
-        { type: 'literal', name: 'api' },
-        { type: 'literal', name: 'empty' },
-      ],
-      isStatic: true,
-      handler: async () => {
-        return new Response(null, {
-          status: 200,
-        });
-      },
-    },
-    {
-      type: 'slice',
-      id: 'slice001',
-      isStatic: true,
-      renderer: async () => <Slice001 />,
-    },
-    {
-      type: 'slice',
-      id: 'slice002',
-      isStatic: false,
-      renderer: async () => <Slice002 />,
-    },
+        if (gate === 'missing') {
+          requestNotFound();
+        }
+        const result = await next();
+        if (gate && result instanceof Response) {
+          result.headers.append('set-cookie', 'session=interceptor; HttpOnly; Path=/');
+          result.headers.append('set-cookie', 'preferences=compact; Path=/');
+          result.headers.set('x-waku-test-interceptor', 'kept');
+        }
+        if (gate === 'after') {
+          requestRedirect('/foo');
+        } else if (gate === 'after-not-found') {
+          requestNotFound();
+        }
+        return result;
+      }),
   ],
 });
 
-export default adapter(router);
+const AsyncPage = async () => {
+  await Promise.resolve();
+  if (getRequest().headers.get('x-waku-test-gate') === 'deny') {
+    requestRedirect('/foo');
+  }
+  return (
+    <>
+      <h1>Async page</h1>
+      <Link to="/">Home</Link>
+    </>
+  );
+};
+
+const runtimeRouter = defineRouter({
+  getHas404: async () => false,
+  resolve: async () => ({
+    elements: {
+      root,
+      route: { render: () => <AsyncPage /> },
+    },
+  }),
+});
+
+export default adapter({
+  ...router,
+  handleRequest: (input, utils) => {
+    const route = parseRouterRequest(input.req);
+    if (
+      route?.type === 'route' &&
+      (route.path === '/interceptor-cache' || route.path === '/interceptor-missing')
+    ) {
+      return interceptedRouter.handleRequest(input, utils);
+    }
+    return route?.type === 'route' && route.path === '/async-cache'
+      ? runtimeRouter.handleRequest(input, utils)
+      : router.handleRequest(input, utils);
+  },
+});

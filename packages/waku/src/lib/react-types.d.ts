@@ -40,7 +40,7 @@ declare module 'react-server-dom-webpack/server.edge' {
     identifierPrefix?: string;
     signal?: AbortSignal;
     temporaryReferences?: TemporaryReferenceSet | undefined;
-    onError?: ((error: unknown) => void) | undefined;
+    onError?: ((error: unknown) => string | undefined) | undefined;
     onPostpone?: ((reason: string) => void) | undefined;
   };
 
@@ -69,15 +69,11 @@ declare module 'react-server-dom-webpack/server.edge' {
 declare module 'react-server-dom-webpack/client' {
   type TemporaryReferenceSet = Map<string, Reference | symbol>;
 
-  type CallServerCallback = <T, A extends unknown[] = unknown[]>(
-    string,
-    args: A,
-  ) => Promise<T>;
+  type CallServerCallback = <T, A extends unknown[] = unknown[]>(string, args: A) => Promise<T>;
 
   type Options<T> = {
     callServer?: CallServerCallback<T>;
-    debugChannel?:
-      { writable?: WritableStream; readable?: ReadableStream } | undefined;
+    debugChannel?: { writable?: WritableStream; readable?: ReadableStream } | undefined;
     findSourceMapURL?: (filename: string, environmentName: string) => string;
     temporaryReferences?: TemporaryReferenceSet;
   };
@@ -85,7 +81,7 @@ declare module 'react-server-dom-webpack/client' {
   export function createFromFetch<T>(
     promiseForResponse: Promise<Response>,
     options?: Options<T>,
-  ): Promise<T>;
+  ): PromiseLike<T>;
   export function encodeReply(
     value: ReactServerValue,
     options?: { temporaryReferences?: TemporaryReferenceSet },

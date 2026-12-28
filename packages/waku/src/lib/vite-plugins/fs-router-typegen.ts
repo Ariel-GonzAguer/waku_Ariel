@@ -1,38 +1,26 @@
-// waku/router is technically a separate library from waku core.
-// This file is an exception placed here so that fsRouter users
-// get automatic type generation with better DX.
-
 import { existsSync, readFileSync } from 'node:fs';
 import { readdir, writeFile } from 'node:fs/promises';
 import { parse, transformWithOxc } from 'vite';
-import type { ParseResult, Plugin } from 'vite';
+import type { Plugin } from 'vite';
+// Layering rule: src/lib must not import src modules outside src/lib.
+// Exception: typegen must share fsRouter's path conventions.
+import { getGrouplessPath, isIgnoredPath } from '../../router/isomorphic-utils/route-path.js';
 import { EXTENSIONS, SRC_PAGES, SRC_SERVER_ENTRY } from '../constants.js';
-import { getGrouplessPath } from '../utils/create-pages.js';
-import { isIgnoredPath } from '../utils/fs-router.js';
-import { joinPath } from '../utils/path.js';
+import { joinPath } from '../utils-isomorphic/path.js';
 
-type ProgramNode = ParseResult['program'];
-type ImportDeclaration = ProgramNode['body'][number] & {
-  type: 'ImportDeclaration';
-};
-type ImportSpecifier = ImportDeclaration['specifiers'][number] & {
-  type: 'ImportSpecifier';
-};
-type ExportNamedDeclaration = ProgramNode['body'][number] & {
-  type: 'ExportNamedDeclaration';
-};
-type ExportSpecifier = ExportNamedDeclaration['specifiers'][number] & {
-  type: 'ExportSpecifier';
+type FsRouterDirs = {
+  pagesDir?: string;
+  apiDir?: string;
+  slicesDir?: string;
+  interceptorsDir?: string;
 };
 
 // https://tc39.es/ecma262/multipage/ecmascript-language-lexical-grammar.html#sec-names-and-keywords
 // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Lexical_grammar#identifiers
 // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Lexical_grammar#reserved_words
-export function toIdentifier(input: string): string {
+const toIdentifier = (input: string): string => {
   // Strip the file extension
-  let identifier = input.includes('.')
-    ? input.split('.').slice(0, -1).join('.')
-    : input;
+  let identifier = input.includes('.') ? input.split('.').slice(0, -1).join('.') : input;
   // Replace any characters besides letters, numbers, underscores, and dollar signs with underscores
   identifier = identifier.replace(/[^\p{L}\p{N}_$]/gu, '_');
   // Ensure it starts with a letter
@@ -53,11 +41,17 @@ export function toIdentifier(input: string): string {
       })
       .join('')
   );
-}
+};
+export const toIdentifierForTest = toIdentifier;
 
-export function getImportModuleNames(filePaths: string[]): {
+const toStringLiteral = (value: string) => `'${value.replace(/[\\']/g, '\\$&')}'`;
+export const toStringLiteralForTest = toStringLiteral;
+
+const getImportModuleNames = (
+  filePaths: string[],
+): {
   [k: string]: string;
-} {
+} => {
   const moduleNameCount: { [k: string]: number } = {};
   const moduleNames: { [k: string]: string } = {};
   for (const filePath of filePaths) {
@@ -73,7 +67,8 @@ export function getImportModuleNames(filePaths: string[]): {
     }
   }
   return moduleNames;
-}
+};
+export const getImportModuleNamesForTest = getImportModuleNames;
 
 const parseModule = async (filePath: string) => {
   const source = readFileSync(filePath, 'utf8');
@@ -86,38 +81,40 @@ const parseModule = async (filePath: string) => {
     lang,
     jsx: 'preserve',
   });
-  return (await parse(filePath, transformed.code, { lang } as never)).program;
+  return (await parse(filePath, transformed.code, { lang })).module;
 };
 
-const getImportedName = (specifier: ImportSpecifier) =>
-  specifier.imported.type === 'Identifier'
-    ? specifier.imported.name
-    : String(specifier.imported.value);
-
-const getExportedName = (specifier: ExportSpecifier) =>
-  specifier.exported.type === 'Identifier'
-    ? specifier.exported.name
-    : String(specifier.exported.value);
-
-export const fsRouterTypegenPlugin = (opts: { srcDir: string }): Plugin => {
+/**
+ * Generates `pages.gen.ts` for fsRouter while the dev server runs. Waku adds it
+ * by default. `srcDir` is Waku's `srcDir`, and the other options are fsRouter's
+ * directory options with the same defaults. To match an fsRouter configured with
+ * custom directories, add it to `vite.plugins` in `waku.config.ts` with the same
+ * options; it replaces the default one.
+ *
+ * @example
+ * import { unstable_fsRouterTypegenPlugin as fsRouterTypegenPlugin } from 'waku/vite-plugins';
+ *
+ * fsRouterTypegenPlugin({ srcDir: 'src', slicesDir: '_fragments' });
+ */
+export function fsRouterTypegenPlugin(opts: { srcDir: string } & FsRouterDirs): Plugin {
   return {
     name: 'waku:vite-plugins:fs-router-typegen',
     apply: 'serve',
     configureServer(server) {
-      const srcDir = joinPath(server.config.root, opts.srcDir);
-      const pagesDir = joinPath(srcDir, SRC_PAGES);
+      const srcPath = joinPath(server.config.root, opts.srcDir);
+      const pagesPath = joinPath(srcPath, opts.pagesDir ?? SRC_PAGES);
 
-      const outputFile = joinPath(srcDir, 'pages.gen.ts');
+      const outputFile = joinPath(srcPath, 'pages.gen.ts');
       const updateGeneratedFile = async (file: string | undefined) => {
         // skip when the changed file is the generated file itself
         if (file && outputFile.endsWith(file)) {
           return;
         }
         // skip when the entries file exists or pages dir does not exist
-        if (!existsSync(pagesDir) || !(await detectFsRouterUsage(srcDir))) {
+        if (!existsSync(pagesPath) || !(await detectFsRouterUsage(srcPath))) {
           return;
         }
-        const generation = await generateFsRouterTypes(pagesDir);
+        const generation = await generateFsRouterTypes(srcPath, opts);
         if (!generation) {
           // skip failures
           return;
@@ -137,7 +134,7 @@ export const fsRouterTypegenPlugin = (opts: { srcDir: string }): Plugin => {
       void updateGeneratedFile(undefined);
     },
   };
-};
+}
 
 export async function detectFsRouterUsage(srcDir: string): Promise<boolean> {
   const existingServerEntry = EXTENSIONS.map((ext) =>
@@ -150,40 +147,28 @@ export async function detectFsRouterUsage(srcDir: string): Promise<boolean> {
   }
 
   try {
-    const file = await parseModule(existingServerEntry);
-    const usesFsRouter = file.body.some((node) => {
-      if (node.type !== 'ImportDeclaration') {
-        return false;
-      }
-      if (
-        node.source.type !== 'Literal' ||
-        typeof node.source.value !== 'string' ||
-        !node.source.value.startsWith('waku')
-      ) {
-        return false;
-      }
-      return node.specifiers.some((specifier) => {
-        if (
-          specifier.type !== 'ImportSpecifier' ||
-          specifier.local.type !== 'Identifier'
-        ) {
-          return false;
-        }
-        return getImportedName(specifier) === 'fsRouter';
-      });
-    });
-    return usesFsRouter;
+    const module = await parseModule(existingServerEntry);
+    return module.staticImports.some(
+      ({ moduleRequest, entries }) =>
+        moduleRequest.value.startsWith('waku') &&
+        entries.some(({ importName }) => importName.name === 'fsRouter'),
+    );
   } catch {
     return false;
   }
 }
 
-export async function generateFsRouterTypes(pagesDir: string) {
+export async function generateFsRouterTypes(srcPath: string, opts?: FsRouterDirs) {
+  const {
+    pagesDir = SRC_PAGES,
+    apiDir = '_api',
+    slicesDir = '_slices',
+    interceptorsDir = '_interceptors',
+  } = opts || {};
+  const pagesPath = joinPath(srcPath, pagesDir);
+  const nonPageDirs = new Set([apiDir, slicesDir, interceptorsDir]);
   // Recursively collect `.tsx` files in the given directory
-  const collectFiles = async (
-    dir: string,
-    files: string[] = [],
-  ): Promise<string[]> => {
+  const collectFiles = async (dir: string, files: string[] = []): Promise<string[]> => {
     // TODO revisit recursive option for readdir once more stable
     // https://nodejs.org/docs/latest-v20.x/api/fs.html#direntparentpath
     const entries = await readdir(dir, { withFileTypes: true });
@@ -193,7 +178,7 @@ export async function generateFsRouterTypes(pagesDir: string) {
         await collectFiles(fullPath, files);
       } else {
         if (entry.name.endsWith('.tsx')) {
-          files.push(fullPath.slice(pagesDir.length));
+          files.push(fullPath.slice(pagesPath.length));
         }
       }
     }
@@ -201,37 +186,16 @@ export async function generateFsRouterTypes(pagesDir: string) {
   };
 
   const fileExportsGetConfig = async (filePath: string) => {
-    const file = await parseModule(pagesDir + filePath);
-    return file.body.some((node) => {
-      if (node.type !== 'ExportNamedDeclaration') {
-        return false;
-      }
-      if (
-        node.declaration?.type === 'VariableDeclaration' &&
-        node.declaration.declarations.some(
-          (decl) =>
-            decl.id.type === 'Identifier' && decl.id.name === 'getConfig',
-        )
-      ) {
-        return true;
-      }
-      if (
-        node.declaration?.type === 'FunctionDeclaration' &&
-        node.declaration.id?.name === 'getConfig'
-      ) {
-        return true;
-      }
-      return node.specifiers.some(
-        (specifier) =>
-          specifier.type === 'ExportSpecifier' &&
-          getExportedName(specifier) === 'getConfig',
-      );
-    });
+    const module = await parseModule(pagesPath + filePath);
+    return module.staticExports.some(({ entries }) =>
+      entries.some(({ exportName }) => exportName.name === 'getConfig'),
+    );
   };
 
   const generateFile = async (filePaths: string[]): Promise<string | null> => {
-    const fileInfo: { path: string; src: string; hasGetConfig: boolean }[] = [];
-    const layoutPaths: string[] = [];
+    type FileInfo = { path: string; src: string; hasGetConfig: boolean };
+    const fileInfo: FileInfo[] = [];
+    const layoutInfo: FileInfo[] = [];
     const moduleNames = getImportModuleNames(filePaths);
 
     for (const filePath of filePaths) {
@@ -244,11 +208,19 @@ export async function generateFsRouterTypes(pagesDir: string) {
         return null;
       }
 
-      if (isIgnoredPath(filePath.split('/'))) {
+      if (
+        isIgnoredPath(filePath.split('/')) ||
+        nonPageDirs.has(filePath.split('/')[1]!) ||
+        filePath.endsWith('/_root.tsx')
+      ) {
         continue;
       } else if (filePath.endsWith('/_layout.tsx')) {
         const path = filePath.slice(0, -'/_layout.tsx'.length);
-        layoutPaths.push(getGrouplessPath(path) || '/');
+        layoutInfo.push({
+          path: getGrouplessPath(path) || '/',
+          src,
+          hasGetConfig,
+        });
       } else if (filePath.endsWith('/index.tsx')) {
         const path = filePath.slice(0, -'/index.tsx'.length);
         fileInfo.push({
@@ -266,47 +238,49 @@ export async function generateFsRouterTypes(pagesDir: string) {
     }
 
     const hasAnyGetConfig = fileInfo.some((file) => file.hasGetConfig);
+    const getConfigFiles = [...fileInfo, ...layoutInfo].filter((file) => file.hasGetConfig);
     const lines: string[] = [
       '// deno-fmt-ignore-file',
-      '// biome-ignore format: generated types do not need formatting',
+      '// biome-ignore-all format: generated types do not need formatting',
       '// prettier-ignore',
       hasAnyGetConfig
         ? "import type { PathsForPages, GetConfigResponse, SearchCodecsForPages } from 'waku/router';"
         : "import type { PathsForPages } from 'waku/router';",
     ];
 
-    if (hasAnyGetConfig) {
+    if (getConfigFiles.length) {
       lines.push('');
-      for (const file of fileInfo) {
-        if (!file.hasGetConfig) {
-          continue;
-        }
+      for (const file of getConfigFiles) {
         const moduleName = moduleNames[file.src];
         lines.push(
           `// prettier-ignore`,
-          `import type { getConfig as ${moduleName}_getConfig } from './${SRC_PAGES}/${file.src.replace('.tsx', '')}';`,
+          `import type { getConfig as ${moduleName}_getConfig } from ${toStringLiteral(`./${pagesDir}/${file.src.replace('.tsx', '')}`)};`,
         );
       }
     }
 
-    lines.push('', '// prettier-ignore', 'type Page =');
+    lines.push('', '// prettier-ignore', fileInfo.length ? 'type Page =' : 'type Page = never');
     for (const file of fileInfo) {
       const moduleName = moduleNames[file.src];
       if (file.hasGetConfig) {
         lines.push(
-          `| ({ path: '${file.path}' } & GetConfigResponse<typeof ${moduleName}_getConfig>)`,
+          `| ({ path: ${toStringLiteral(file.path)} } & GetConfigResponse<typeof ${moduleName}_getConfig>)`,
         );
       } else {
-        lines.push(`| { path: '${file.path}'; render: 'static' }`);
+        lines.push(`| { path: ${toStringLiteral(file.path)}; render: 'static' }`);
       }
     }
     lines[lines.length - 1] += ';';
 
-    const uniqueLayoutPaths = [...new Set(layoutPaths)];
-    if (uniqueLayoutPaths.length) {
+    if (layoutInfo.length) {
       lines.push('', '// prettier-ignore', 'type Layout =');
-      for (const path of uniqueLayoutPaths) {
-        lines.push(`| { path: '${path}' }`);
+      for (const file of layoutInfo) {
+        const moduleName = moduleNames[file.src];
+        lines.push(
+          file.hasGetConfig
+            ? `| ({ path: ${toStringLiteral(file.path)} } & Awaited<ReturnType<typeof ${moduleName}_getConfig>>)`
+            : `| { path: ${toStringLiteral(file.path)} }`,
+        );
       }
       lines[lines.length - 1] += ';';
     }
@@ -320,12 +294,10 @@ export async function generateFsRouterTypes(pagesDir: string) {
       '  }',
       '  interface CreatePagesConfig {',
       '    pages: Page;',
-      ...(uniqueLayoutPaths.length ? ['    layouts: Layout;'] : []),
+      ...(layoutInfo.length ? ['    layouts: Layout;'] : []),
       '  }',
       ...(hasAnyGetConfig
-        ? [
-            '  interface SearchCodecsConfig extends SearchCodecsForPages<Page> {}',
-          ]
+        ? ['  interface SearchCodecsConfig extends SearchCodecsForPages<Page> {}']
         : []),
       '}',
       '',
@@ -336,7 +308,7 @@ export async function generateFsRouterTypes(pagesDir: string) {
     return result;
   };
 
-  const files = (await collectFiles(pagesDir)).sort();
+  const files = (await collectFiles(pagesPath)).sort();
   if (!files.length) {
     return;
   }

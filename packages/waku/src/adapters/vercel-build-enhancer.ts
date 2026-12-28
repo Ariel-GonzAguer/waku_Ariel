@@ -13,7 +13,7 @@ export type BuildOptions = {
   serverless: boolean;
 };
 
-async function postBuild({
+const postBuild = async ({
   assetsDir,
   distDir,
   rscBase,
@@ -21,12 +21,12 @@ async function postBuild({
   basePath,
   DIST_PUBLIC,
   serverless,
-}: BuildOptions) {
+}: BuildOptions) => {
   const SERVE_JS = 'serve-vercel.js';
   const serveCode = `
-import { INTERNAL_runFetch } from './server/index.js';
+import { INTERNAL_runFetch, unstable_serverEntry } from './server/index.js';
 
-const getRequestListener = globalThis.__WAKU_HONO_NODE_SERVER_GET_REQUEST_LISTENER__;
+const getRequestListener = unstable_serverEntry.INTERNAL_getRequestListener;
 
 export default getRequestListener(
   (req, ...args) => INTERNAL_runFetch(process.env, req, ...args)
@@ -34,13 +34,13 @@ export default getRequestListener(
 `;
   const publicDir = path.resolve(distDir, DIST_PUBLIC);
   const outputDir = path.resolve('.vercel', 'output');
+  rmSync(outputDir, { recursive: true, force: true });
   cpSync(publicDir, path.join(outputDir, 'static'), { recursive: true });
 
   if (serverless) {
     // for serverless function
     // TODO(waku): can use `@vercel/nft` to packaging with native dependencies
     const serverlessDir = path.join(outputDir, 'functions', rscBase + '.func');
-    rmSync(serverlessDir, { recursive: true, force: true });
     mkdirSync(path.join(serverlessDir, distDir), {
       recursive: true,
     });
@@ -55,7 +55,7 @@ export default getRequestListener(
       });
     }
     const vcConfigJson = {
-      runtime: 'nodejs22.x',
+      runtime: 'nodejs24.x',
       handler: `${distDir}/${SERVE_JS}`,
       launcherType: 'Nodejs',
     };
@@ -87,11 +87,8 @@ export default getRequestListener(
   ];
   const configJson = { version: 3, routes };
   mkdirSync(outputDir, { recursive: true });
-  writeFileSync(
-    path.join(outputDir, 'config.json'),
-    JSON.stringify(configJson, null, 2),
-  );
-}
+  writeFileSync(path.join(outputDir, 'config.json'), JSON.stringify(configJson, null, 2));
+};
 
 export default async function buildEnhancer(
   build: (utils: unknown, options: BuildOptions) => Promise<void>,

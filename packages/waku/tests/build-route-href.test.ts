@@ -1,10 +1,9 @@
 import { describe, expect, test } from 'vitest';
-import { buildRouteHref } from '../src/router/isomorphic-utils/build-route-href.js';
+import { unstable_createRouteHref } from '../src/router/base-types.js';
 
 type Search = { tab: string; page: number };
 
 const codec = {
-  id: 'href-test',
   parse: (query: string): Search => {
     const sp = new URLSearchParams(query);
     return { tab: sp.get('tab') ?? '', page: Number(sp.get('page')) || 1 };
@@ -14,140 +13,152 @@ const codec = {
       tab: search.tab,
       page: String(search.page),
     }).toString(),
-} as const;
+};
 
-declare module '../src/router/base-types.js' {
-  interface SearchCodecsConfig {
-    '/href-search': typeof codec;
-    '/p/[slug]': typeof codec;
-  }
-}
+const post = unstable_createRouteHref({ path: '/posts/[slug]' });
+const docs = unstable_createRouteHref({ path: '/docs/[...path]' });
+const about = unstable_createRouteHref({ path: '/about' });
+const exact = unstable_createRouteHref({
+  path: '/(g)/exact/[slug]',
+  exactPath: true,
+});
+const searchPage = unstable_createRouteHref({
+  path: '/href-search',
+  search: codec,
+});
 
-// A codec resolver, as push/Link build it from <Unstable_SearchCodecsProvider>.
-const resolveCodec = (routePath: string) =>
-  routePath === '/href-search' || routePath === '/p/[slug]' ? codec : undefined;
-
-describe('buildRouteHref', () => {
+describe('route href construction', () => {
   test('static routes', () => {
-    expect(buildRouteHref({ to: '/' })).toBe('/');
-    expect(buildRouteHref({ to: '/about' })).toBe('/about');
+    expect(unstable_createRouteHref({ path: '/' })()).toBe('/');
+    expect(about()).toBe('/about');
   });
 
   test('fills a slug and URL-encodes the value', () => {
-    expect(
-      buildRouteHref({ to: '/posts/[slug]', params: { slug: 'hello' } }),
-    ).toBe('/posts/hello');
-    expect(
-      buildRouteHref({ to: '/posts/[slug]', params: { slug: 'a b/c' } }),
-    ).toBe('/posts/a%20b%2Fc');
+    expect(post({ params: { slug: 'hello' } })).toBe('/posts/hello');
+    expect(post({ params: { slug: 'a b/c' } })).toBe('/posts/a%20b%2Fc');
+  });
+
+  test('encodes literal text as a browser would', () => {
+    const menu = unstable_createRouteHref({
+      path: '/caf\u00e9 menu/\u00e9[item]',
+    });
+    expect(menu({ params: { item: 'a b' } })).toBe('/caf%C3%A9%20menu/%C3%A9a%20b');
+  });
+
+  test('spells params like the static paths they reach', () => {
+    const author = unstable_createRouteHref({ path: '/authors/@[name]' });
+    expect(author({ params: { name: 'a@b+c' } })).toBe('/authors/@a@b+c');
+    expect(author({ params: { name: 'a\\b' } })).toBe('/authors/@a%5Cb');
+    expect(docs({ params: { path: ['a:b', 'caf\u00e9'] } })).toBe('/docs/a:b/caf%C3%A9');
   });
 
   test('fills a prefixed slug', () => {
-    expect(buildRouteHref({ to: '/@[name]', params: { name: 'foo' } })).toBe(
-      '/@foo',
-    );
+    const profile = unstable_createRouteHref({ path: '/@[name]' });
+    expect(profile({ params: { name: 'foo' } })).toBe('/@foo');
   });
 
   test('fills a catch-all', () => {
-    expect(
-      buildRouteHref({ to: '/docs/[...path]', params: { path: ['a', 'b'] } }),
-    ).toBe('/docs/a/b');
+    expect(docs({ params: { path: ['a', 'b'] } })).toBe('/docs/a/b');
   });
 
-  test('root catch-all allows an empty array (matches "/")', () => {
-    expect(buildRouteHref({ to: '/[...path]', params: { path: [] } })).toBe(
-      '/',
-    );
+  test('root catch-all allows an empty array', () => {
+    const root = unstable_createRouteHref({ path: '/[...path]' });
+    expect(root({ params: { path: [] } })).toBe('/');
   });
 
-  test('prefixed catch-all rejects an empty array (matches the matcher)', () => {
-    expect(() =>
-      buildRouteHref({ to: '/docs/[...path]', params: { path: [] } }),
-    ).toThrow();
+  test('prefixed catch-all rejects an empty array', () => {
+    expect(() => docs({ params: { path: [] } })).toThrow();
   });
 
   test('removes route groups', () => {
-    expect(buildRouteHref({ to: '/(marketing)/about' })).toBe('/about');
+    const marketing = unstable_createRouteHref({ path: '/(marketing)/about' });
+    expect(marketing()).toBe('/about');
   });
 
-  test('serializes search via the resolved codec', () => {
-    expect(
-      buildRouteHref(
-        { to: '/href-search', search: { tab: 'x', page: 2 } },
-        resolveCodec,
-      ),
-    ).toBe('/href-search?tab=x&page=2');
+  test('uses an exact path literally', () => {
+    expect(exact()).toBe('/exact/[slug]');
+    expect(exact({ hash: 'top' })).toBe('/exact/[slug]#top');
+    expect(unstable_createRouteHref({ path: '/v[...rest]', exactPath: true })()).toBe(
+      '/v[...rest]',
+    );
   });
 
-  test('throws when search is passed but no codec resolves', () => {
-    expect(() =>
-      buildRouteHref(
-        {
-          to: '/about',
-          // @ts-expect-error a route without a codec cannot pass search
-          search: { a: '1' },
-        },
-        resolveCodec,
-      ),
-    ).toThrow(/no search codec/);
+  test('serializes search via the supplied codec', () => {
+    expect(searchPage({ search: { tab: 'x', page: 2 } })).toBe('/href-search?tab=x&page=2');
+  });
+
+  test('throws when search is passed without a codec', () => {
+    // @ts-expect-error a factory without a codec cannot accept search
+    expect(() => about({ search: { a: '1' } })).toThrow(/no search codec/);
   });
 
   test('appends a hash with or without a leading #', () => {
-    expect(buildRouteHref({ to: '/about', hash: 'top' })).toBe('/about#top');
-    expect(buildRouteHref({ to: '/about', hash: '#top' })).toBe('/about#top');
+    expect(about({ hash: 'top' })).toBe('/about#top');
+    expect(about({ hash: '#top' })).toBe('/about#top');
   });
 
   test('combines params, search, and hash', () => {
+    const page = unstable_createRouteHref({ path: '/p/[slug]', search: codec });
     expect(
-      buildRouteHref(
-        {
-          to: '/p/[slug]',
-          params: { slug: 'hello' },
-          search: { tab: 'comments', page: 1 },
-          hash: 'reply',
-        },
-        resolveCodec,
-      ),
+      page({
+        params: { slug: 'hello' },
+        search: { tab: 'comments', page: 1 },
+        hash: 'reply',
+      }),
     ).toBe('/p/hello?tab=comments&page=1#reply');
   });
 
   test('throws on a missing param', () => {
     // @ts-expect-error params is required for a route with a slug
-    expect(() => buildRouteHref({ to: '/posts/[slug]' })).toThrow();
+    expect(() => post()).toThrow();
   });
 });
 
-describe('buildRouteHref types', () => {
+describe('route href factory types', () => {
   test('params are derived from the route pattern', () => {
-    // Type-level assertions; the closure is never invoked, so the invalid
-    // calls do not run.
     const assertTypes = () => {
-      buildRouteHref({ to: '/posts/[slug]', params: { slug: 'a' } });
-      buildRouteHref({ to: '/docs/[...path]', params: { path: ['a', 'b'] } });
-      buildRouteHref({ to: '/about' });
+      post({ params: { slug: 'a' } });
+      docs({ params: { path: ['a', 'b'] } });
+      about();
       // @ts-expect-error missing required slug param
-      buildRouteHref({ to: '/posts/[slug]', params: {} });
+      post({ params: {} });
       // @ts-expect-error a static route accepts no params
-      buildRouteHref({ to: '/about', params: { slug: 'a' } });
+      about({ params: { slug: 'a' } });
       // @ts-expect-error unknown param name
-      buildRouteHref({ to: '/posts/[slug]', params: { id: 'a' } });
+      post({ params: { id: 'a' } });
+      exact();
+      // @ts-expect-error an exact path takes no params
+      exact({ params: { slug: 'a' } });
+      const maybeExact = (flag: boolean) =>
+        unstable_createRouteHref({ path: '/posts/[slug]', exactPath: flag });
+      // @ts-expect-error a path that may not be exact needs its params
+      maybeExact(false)();
+      maybeExact(false)({ params: { slug: 'a' } });
+      const fromOptions = (options: { path: '/posts/[slug]'; exactPath?: true }) =>
+        unstable_createRouteHref(options);
+      // @ts-expect-error an optional exactPath may be absent
+      fromOptions({ path: '/posts/[slug]' })();
+      const notExact = unstable_createRouteHref({
+        path: '/posts/[slug]',
+        exactPath: false,
+      });
+      const reused = unstable_createRouteHref({
+        path: notExact.path,
+        exactPath: notExact.exactPath ?? true,
+      });
+      // @ts-expect-error a reused exactPath may be false
+      reused();
     };
     expect(typeof assertTypes).toBe('function');
   });
 
-  test('search is typed by the route codec', () => {
+  test('search is typed by the local codec', () => {
     const assertTypes = () => {
-      buildRouteHref({ to: '/href-search', search: { tab: 'x', page: 2 } });
-      buildRouteHref({
-        to: '/href-search',
-        // @ts-expect-error search must match the codec's shape
-        search: { tab: 'x' },
-      });
-      buildRouteHref({
-        to: '/about',
-        // @ts-expect-error a route without a codec cannot pass search
-        search: { a: '1' },
-      });
+      searchPage({ search: { tab: 'x', page: 2 } });
+      // @ts-expect-error search must match the codec's shape
+      searchPage({ search: { tab: 'x' } });
+      // @ts-expect-error a factory without a codec cannot pass search
+      about({ search: { a: '1' } });
     };
     expect(typeof assertTypes).toBe('function');
   });

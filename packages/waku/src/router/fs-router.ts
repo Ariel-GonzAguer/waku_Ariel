@@ -1,16 +1,41 @@
 import type { FunctionComponent, ReactNode } from 'react';
 import type { ImportGlobFunction } from 'vite/types/importGlob.d.ts';
-import { unstable_isIgnoredPath as isIgnoredPath } from '../minimal/server.js';
-import type { Unstable_SearchCodec } from './create-pages-utils/inferred-path-types.js';
-import { METHODS, createPages } from './create-pages.js';
-import type { Method } from './create-pages.js';
-import type { HandlerInterceptor } from './define-router.js';
+// Import the public API directly; the server barrel would cycle through fsRouter.
+import { createPages } from './create-pages.js';
+import type { CreateApi, CreateInterceptor, CreatePage } from './create-pages.js';
+import { isIgnoredPath } from './isomorphic-utils/route-path.js';
+
+type DynamicApi = Extract<Parameters<CreateApi>[0], { render: 'dynamic'; handlers: object }>;
+
+const METHODS: Record<Exclude<keyof DynamicApi['handlers'], 'all'>, true> = {
+  GET: true,
+  HEAD: true,
+  POST: true,
+  PUT: true,
+  DELETE: true,
+  OPTIONS: true,
+  PATCH: true,
+  QUERY: true,
+};
 
 declare global {
   interface ImportMeta {
     glob: ImportGlobFunction;
   }
 }
+
+// Resolve `.` and `..` segments as a URL would, keeping the text as written.
+const resolveDotSegments = (file: string) => {
+  const segments: string[] = [];
+  for (const segment of file.split('/')) {
+    if (segment === '..') {
+      segments.pop();
+    } else if (segment && segment !== '.') {
+      segments.push(segment);
+    }
+  }
+  return segments.join('/');
+};
 
 export function fsRouter(
   /**
@@ -54,20 +79,11 @@ export function fsRouter(
     unstable_skipBuild,
   } = options || {};
   return createPages(
-    async ({
-      createPage,
-      createLayout,
-      createRoot,
-      createApi,
-      createSlice,
-      createInterceptor,
-    }) => {
+    async ({ createPage, createLayout, createRoot, createApi, createSlice, createInterceptor }) => {
       const pagesDirPrefix = pagesDir + '/';
       for (const file of Object.keys(modules).sort()) {
-        // Use WHATWG URL encoding for the file path (different from RFC2396-based encoding)
-        const srcPath = new URL(file, 'http://localhost:3000').pathname.slice(
-          1,
-        );
+        // A file name is route text, which Waku encodes for the URL.
+        const srcPath = resolveDotSegments(file);
         if (!srcPath.startsWith(pagesDirPrefix)) {
           continue;
         }
@@ -81,7 +97,7 @@ export function fsRouter(
         }
         if (pathItems.at(0) === interceptorsDir) {
           const interceptorMod = (await modules[file]!()) as {
-            default: HandlerInterceptor;
+            default: Parameters<CreateInterceptor>[0];
           };
           createInterceptor(interceptorMod.default);
           continue;
@@ -90,8 +106,9 @@ export function fsRouter(
           default: FunctionComponent<{ children: ReactNode }>;
           getConfig?: () => Promise<{
             render?: 'static' | 'dynamic';
+            unstable_noSsr?: boolean;
             unstable_getEtag?: (props?: any) => Promise<string | undefined>;
-            unstable_searchCodec?: Unstable_SearchCodec<any>;
+            unstable_searchCodec?: Parameters<CreatePage>[0]['unstable_searchCodec'];
           }>;
           GET?: (req: Request) => Promise<Response>;
         };
@@ -103,11 +120,7 @@ export function fsRouter(
             ? pathItems.slice(0, -1)
             : pathItems
           ).join('/');
-        if (pathItems.at(-1) === '[path]') {
-          throw new Error(
-            'Page file cannot be named [path]. This will conflict with the path prop of the page component.',
-          );
-        } else if (pathItems.at(0) === apiDir) {
+        if (pathItems.at(0) === apiDir) {
           // Strip the apiDir prefix from the path (e.g., _api/hello.txt -> hello.txt)
           const apiPath = '/' + pathItems.slice(1).join('/');
           if (config?.render === 'static') {
@@ -125,18 +138,18 @@ export function fsRouter(
               unstable_sourceFile: srcPath,
             });
           } else {
-            const validMethods = new Set(METHODS);
+            const validMethods = new Set(Object.keys(METHODS));
             const handlers = Object.fromEntries(
               Object.entries(mod).flatMap(([exportName, handler]) => {
                 const isValidExport =
                   exportName === 'getConfig' ||
                   exportName === 'default' ||
-                  validMethods.has(exportName as Method);
+                  validMethods.has(exportName);
                 if (!isValidExport) {
                   console.warn(
-                    `API ${path} has an invalid export: ${exportName}. Valid exports are: ${METHODS.join(
-                      ', ',
-                    )}`,
+                    `API ${path} has an invalid export: ${exportName}. Valid exports are: ${Object.keys(
+                      METHODS,
+                    ).join(', ')}`,
                   );
                 }
                 return isValidExport && exportName !== 'getConfig'
@@ -164,7 +177,12 @@ export function fsRouter(
         } else if (pathItems.at(-1) === '_layout') {
           createLayout({
             path,
-            component: mod.default,
+            // frames the dynamic routes under a pruned static layout
+            component:
+              mod.default ??
+              (() => {
+                throw new Error('No default export: ' + srcPath);
+              }),
             render: 'static',
             ...config,
             unstable_sourceFile: srcPath,

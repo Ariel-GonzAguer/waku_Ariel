@@ -1,20 +1,14 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
+import { json } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import * as p from '@clack/prompts';
-import fse from 'fs-extra/esm';
 import pc from 'picocolors';
-import checkForUpdate from 'update-check';
-import {
-  downloadAndExtract,
-  parseExampleOption,
-} from './helpers/example-option.js';
-import {
-  getTemplateNames,
-  installTemplate,
-} from './helpers/install-template.js';
+import { downloadAndExtract, parseExampleOption } from './helpers/example-option.js';
+import { installTemplate, readTemplateNames } from './helpers/install-template.js';
 
 const userAgent = process.env.npm_config_user_agent || '';
 
@@ -26,11 +20,13 @@ const packageManager = /bun/.test(userAgent)
       ? 'yarn'
       : 'npm';
 
+const packageManagerVersion = userAgent.match(/^(?:npm|pnpm|bun)\/(\d+\.\d+\.\d+)(?:\s|$)/)?.[1];
+
 const commands = {
   pnpm: {
     install: 'pnpm install',
     dev: 'pnpm dev',
-    create: 'pnpm create waku',
+    create: 'pnpm create waku@latest',
   },
   yarn: {
     install: 'yarn',
@@ -40,23 +36,21 @@ const commands = {
   npm: {
     install: 'npm install',
     dev: 'npm run dev',
-    create: 'npm create waku',
+    create: 'npm create waku@latest',
   },
   bun: {
     install: 'bun install',
     dev: 'bun dev',
-    create: 'bun create waku',
+    create: 'bun create waku@latest',
   },
 }[packageManager];
 
-const templateRoot = path.join(
-  fileURLToPath(import.meta.url),
-  '../../templates',
-);
+const templateRoot = path.join(fileURLToPath(import.meta.url), '../../templates');
 
 // FIXME is there a better way with prompts?
-const { values } = parseArgs({
+const { values, positionals } = parseArgs({
   args: process.argv.slice(2),
+  allowPositionals: true,
   options: {
     choose: {
       type: 'boolean',
@@ -87,9 +81,7 @@ const onCancel = () => {
 
 async function doPrompts() {
   const isValidPackageName = (projectName: string) =>
-    /^(?:@[a-z0-9-*~][a-z0-9-*._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(
-      projectName,
-    );
+    /^(?:@[a-z0-9-*~][a-z0-9-*._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/.test(projectName);
 
   const toValidPackageName = (projectName: string) =>
     projectName
@@ -99,34 +91,41 @@ async function doPrompts() {
       .replace(/^[._]/, '')
       .replace(/[^a-z0-9-~]+/g, '-');
 
-  // if the dir is empty or not exist
   const canSafelyOverwrite = (dir: string) =>
-    !existsSync(dir) || readdirSync(dir).length === 0;
+    !existsSync(dir) || readdirSync(dir).every((name) => name === '.git');
 
-  const templateNames = await getTemplateNames(templateRoot);
+  const templateNames = await readTemplateNames(templateRoot);
 
-  if (
-    !values.example &&
-    values.template &&
-    !templateNames.includes(values.template)
-  ) {
+  if (!values.example && values.template && !templateNames.includes(values.template)) {
     p.cancel(
       `${pc.red('✖')} Unknown template "${values.template}". ` +
         `Available templates: ${templateNames.join(', ')}. ` +
-        `Use --example <github-url> to scaffold from an example repository.`,
+        `Use --example to scaffold from an example repository.`,
+    );
+    process.exit(1);
+  }
+
+  if (positionals.length > 1) {
+    p.cancel(
+      `${pc.red('✖')} Unexpected argument "${positionals[1]}".` +
+        (packageManager === 'npm' ? ' Put the options after "--".' : ''),
     );
     process.exit(1);
   }
 
   const defaultProjectName = 'waku-project';
-  let targetDir = values['project-name'] || defaultProjectName;
+  const projectName =
+    values['project-name'] ??
+    positionals[0] ??
+    (process.stdin.isTTY ? undefined : defaultProjectName);
+  let targetDir = projectName || defaultProjectName;
 
   try {
     const results = await p.group(
       {
         projectName: () => {
-          if (values['project-name']) {
-            return Promise.resolve(values['project-name']);
+          if (projectName !== undefined) {
+            return Promise.resolve(projectName);
           }
           return p.text({
             defaultValue: targetDir,
@@ -136,19 +135,21 @@ async function doPrompts() {
         },
         overwrites: ({ results }) => {
           targetDir =
-            typeof results.projectName === 'string'
-              ? results.projectName.trim()
-              : targetDir;
-          if (!canSafelyOverwrite(targetDir)) {
+            typeof results.projectName === 'string' ? results.projectName.trim() : targetDir;
+          if (!targetDir) {
+            throw new Error('Project name must not be empty');
+          }
+          if (!canSafelyOverwrite(path.resolve(targetDir))) {
             return p.confirm({
               message: `${results.projectName} is not empty. Remove existing files and continue?`,
+              initialValue: false,
             });
           }
           return Promise.resolve(true);
         },
         checkOverwrites: ({ results }) => {
           if (!results.overwrites) {
-            p.cancel(pc.red('✖') + ' Operation cancelled');
+            onCancel();
           }
           return Promise.resolve(true);
         },
@@ -167,9 +168,7 @@ async function doPrompts() {
         },
         templateName: () => {
           if (!values.choose || values.template || values.example) {
-            return Promise.resolve(
-              values.template || values.example || templateNames[0],
-            );
+            return Promise.resolve(values.template || values.example || templateNames[0]);
           }
           return p.select({
             message: 'Choose a starter template',
@@ -198,12 +197,12 @@ async function doPrompts() {
 
 function displayUsage() {
   console.log(`
-Usage: ${commands.create} [options]
+Usage: ${commands.create} [project-name] ${packageManager === 'npm' ? '-- ' : ''}[options]
 
 Options:
   --choose              Choose from the template list
   --template            Specify a template
-  --example             Specify an example use as a template
+  --example             Specify an example, such as fs-router/form or a GitHub URL
   --project-name        Specify a project name
   --skip-install        Skip installation of dependencies
   --help                Display this help message
@@ -211,15 +210,25 @@ Options:
 }
 
 async function notifyUpdate() {
-  const packageJson = JSON.parse(
+  const { name, version } = JSON.parse(
     readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
   );
-  const result = await checkForUpdate(packageJson).catch(() => {});
-  if (result?.latest) {
+  const latest = await new Promise<unknown>((resolve, reject) => {
+    https
+      .get(
+        `https://registry.npmjs.org/${name}/latest`,
+        { signal: AbortSignal.timeout(2000) },
+        (res) => resolve(json(res)),
+      )
+      .on('error', reject);
+  })
+    .then((pkg) => (pkg as { version?: unknown }).version)
+    .catch(() => {});
+  if (typeof latest === 'string' && version.localeCompare(latest, 'en-US', { numeric: true }) < 0) {
     console.log(`A new version of 'create-waku' is available!`);
-    console.log('You can update by running: ');
+    console.log('You can use it by running: ');
     console.log();
-    console.log(`    npm i -g create-waku`);
+    console.log(`    ${commands.create}`);
   }
 }
 
@@ -236,10 +245,12 @@ async function init() {
 
   console.log('Setting up project...');
 
-  // doPrompts would exit if the dir exists and overwrite is false
-  fse.emptyDirSync(root);
-  if (!existsSync(root)) {
-    mkdirSync(root, { recursive: true });
+  // doPrompts exits if the dir is not empty and overwriting was declined
+  mkdirSync(root, { recursive: true });
+  for (const name of readdirSync(root)) {
+    if (name !== '.git') {
+      rmSync(path.join(root, name), { recursive: true, force: true });
+    }
   }
 
   if (exampleOption) {
@@ -248,7 +259,14 @@ async function init() {
   } else {
     // If an example repository is not provided for cloning, proceed
     // by installing from a template.
-    await installTemplate(root, packageName, templateRoot, templateName);
+    await installTemplate(
+      root,
+      packageName,
+      templateRoot,
+      templateName,
+      packageManager,
+      packageManagerVersion,
+    );
   }
 
   if (values['skip-install']) {
@@ -268,7 +286,7 @@ async function init() {
   const installProcess = spawn(packageManager, ['install'], {
     stdio: 'inherit',
     shell: process.platform === 'win32',
-    cwd: targetDir,
+    cwd: root,
   });
 
   installProcess.on('close', (code) => {
@@ -279,6 +297,7 @@ async function init() {
       console.log(`${pc.bold(pc.green(commands.install))}`);
       console.log(`${pc.bold(pc.green(commands.dev))}`);
       console.log();
+      process.exitCode = 1;
     } else {
       console.log(`\nDone. Now run:\n`);
       console.log(`${pc.bold(pc.green(`cd ${targetDir}`))}`);
@@ -292,4 +311,5 @@ init()
   .then(notifyUpdate)
   .catch((e) => {
     console.log(e);
+    process.exitCode = 1;
   });

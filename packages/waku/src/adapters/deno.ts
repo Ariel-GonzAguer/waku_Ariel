@@ -17,12 +17,10 @@ const DEFAULT_BODY_LIMIT_MAX_SIZE = 100 * 1024 * 1024;
 
 export default createServerEntryAdapter(
   (
-    { processRequest, processBuild, config, notFoundHtml },
+    { processRequest, processBuild, config },
     options?: {
       bodyLimit?: Parameters<typeof bodyLimit>[0] | false;
-      middlewareFns?: ((opts: {
-        app: HonoForDevAndBuild;
-      }) => MiddlewareHandler)[];
+      middlewareFns?: ((opts: { app: HonoForDevAndBuild }) => MiddlewareHandler)[];
       middlewareModules?: Record<string, () => Promise<unknown>>;
     },
   ) => {
@@ -36,24 +34,16 @@ export default createServerEntryAdapter(
       __WAKU_DENO_ADAPTER_SERVE_STATIC__: serveStatic,
     } = globalThis;
     const app = new Hono();
-    app.notFound((c) => {
-      if (notFoundHtml) {
-        return c.html(notFoundHtml, 404);
-      }
-      return c.text('404 Not Found', 404);
-    });
     if (serveStatic) {
       app.use(serveStatic({ root: path.join(config.distDir, DIST_PUBLIC) }));
     }
     if (bodyLimitOptions !== false) {
-      app.use(
-        bodyLimit(bodyLimitOptions ?? { maxSize: DEFAULT_BODY_LIMIT_MAX_SIZE }),
-      );
+      app.use(bodyLimit(bodyLimitOptions ?? { maxSize: DEFAULT_BODY_LIMIT_MAX_SIZE }));
     }
     for (const middlewareFn of middlewareFns) {
       app.use(middlewareFn({ app }));
     }
-    app.use(middlewareRunner(middlewareModules as never, { app }));
+    app.use(middlewareRunner(middlewareModules, { app }));
     app.use(rscMiddleware({ processRequest }));
     const buildOptions: BuildOptions = {
       distDir: config.distDir,

@@ -1,0 +1,275 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useTransition,
+} from 'react';
+import type {
+  AnchorHTMLAttributes,
+  MouseEvent,
+  ReactElement,
+  ReactNode,
+  Ref,
+  RefObject,
+} from 'react';
+import {
+  type PrefetchOptions,
+  type RouterCache,
+  useRouterCache,
+} from '../client-core-utils/caches.js';
+import {
+  isSameOrigin,
+  isSameRscRoute,
+  otherOriginError,
+  parseRoute,
+  resolveRouteHref,
+} from '../client-core-utils/route-url.js';
+import type { NavigationHref } from '../isomorphic-utils/build-route-href.js';
+import type { RouteProps } from '../isomorphic-utils/route-path.js';
+import { prefetchRouteUnlessReusable, preloadRouteModules } from './route-prefetch.js';
+import { RouterContext, dispatchChangeRoute } from './router-context.js';
+import { scrollToHash, shouldScrollByDefault } from './scroll.js';
+
+const prefetchIfNotCurrent = (
+  cache: RouterCache,
+  current: RouteProps | undefined,
+  resolvedTo: string,
+  options: PrefetchOptions | undefined,
+  getElements: (() => Record<string, unknown>) | undefined,
+) => {
+  if (!current) {
+    return;
+  }
+  const url = new URL(resolvedTo, window.location.href);
+  if (!isSameOrigin(url)) {
+    return;
+  }
+  const route = parseRoute(url);
+  if (!isSameRscRoute(route, current)) {
+    preloadRouteModules(route.path);
+    prefetchRouteUnlessReusable(cache, route, options, getElements);
+  }
+};
+
+// HACK: commit-phase .current write; extracted so react-hooks/immutability ignores it.
+const assignRef = <T,>(ref: RefObject<T | null>, node: T | null): void => {
+  ref.current = node;
+};
+
+const useSharedRef = <T,>(
+  ref: Ref<T | null> | undefined,
+): [RefObject<T | null>, (node: T | null) => void | (() => void)] => {
+  const managedRef = useRef<T | null>(null);
+
+  const handleRef = useCallback(
+    (node: T | null): void | (() => void) => {
+      assignRef(managedRef, node);
+      if (typeof ref === 'function') {
+        const cleanup = ref(node);
+        return () => {
+          assignRef(managedRef, null);
+          if (cleanup) {
+            cleanup();
+          } else {
+            ref(null);
+          }
+        };
+      }
+      if (ref) {
+        assignRef(ref, node);
+      }
+      return () => {
+        assignRef(managedRef, null);
+        if (ref) {
+          assignRef(ref, null);
+        }
+      };
+    },
+    [ref],
+  );
+
+  return [managedRef, handleRef];
+};
+
+const usePrefetchOnView = (
+  cache: RouterCache,
+  ref: RefObject<HTMLAnchorElement | null>,
+  current: RouteProps | undefined,
+  resolvedTo: string,
+  options: PrefetchOptions | undefined,
+  getElements: (() => Record<string, unknown>) | undefined,
+) => {
+  const enabled = !!options;
+  const mode = options?.mode;
+  const ttl = options?.ttl;
+  useEffect(() => {
+    if (!enabled || !ref.current) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            prefetchIfNotCurrent(
+              cache,
+              current,
+              resolvedTo,
+              {
+                ...(mode ? { mode } : {}),
+                ...(ttl !== undefined ? { ttl } : {}),
+              },
+              getElements,
+            );
+          }
+        });
+      },
+      { threshold: 0.1 },
+    );
+    observer.observe(ref.current);
+    return () => {
+      observer.disconnect();
+    };
+  }, [cache, enabled, mode, ttl, current, resolvedTo, ref, getElements]);
+};
+
+const isAltClick = (event: MouseEvent<HTMLAnchorElement>) =>
+  event.button !== 0 || !!(event.metaKey || event.altKey || event.ctrlKey || event.shiftKey);
+
+type NavigationStatus = { pending?: boolean };
+
+const NavigationStatusContext = createContext<NavigationStatus>({});
+
+/**
+ * Returns the navigation status of the enclosing `Link`, like React's
+ * `useFormStatus`. `pending` is `true` while the navigation transition is in
+ * flight, until the destination route's async components resolve. Returns an
+ * empty object when called outside a `Link`.
+ */
+export function useNavigationStatus(): NavigationStatus {
+  return useContext(NavigationStatusContext);
+}
+
+export type LinkProps = {
+  to: NavigationHref;
+  children: ReactNode;
+  /**
+   * Whether the link should scroll on navigation.
+   * - `true`: always scroll
+   * - `false`: never scroll
+   * - `undefined`: scroll on path/hash change or repeated same-hash click (not query-only)
+   */
+  scroll?: boolean;
+  /**
+   * Commit instantly: paint the cached shell + its `<Suspense>` fallbacks right
+   * away and stream the dynamic parts in.
+   */
+  unstable_instant?: boolean;
+  unstable_prefetchOnEnter?: PrefetchOptions;
+  unstable_prefetchOnView?: PrefetchOptions;
+  ref?: Ref<HTMLAnchorElement> | undefined;
+} & Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'href'>;
+
+/**
+ * Client-side navigation link. Renders an `<a>`; click handling pushes through
+ * the router unless the click is modified or prevented. A non-`_self` `target`
+ * is discouraged and still routes in place (use `<a>` instead). A `to` on
+ * another origin is a failure; use `<a>` for external URLs. Failures surface
+ * through the router error boundary rather than a returned promise.
+ */
+export function Link({
+  to,
+  children,
+  scroll,
+  unstable_instant,
+  unstable_prefetchOnEnter,
+  unstable_prefetchOnView,
+  ref: refProp,
+  ...props
+}: LinkProps): ReactElement {
+  const resolvedTo = resolveRouteHref(to);
+  const router = useContext(RouterContext);
+  const changeRoute = router
+    ? router.changeRoute
+    : () => {
+        throw new Error('Missing Router');
+      };
+  const [isPending, startTransition] = useTransition();
+  const [refused, setRefused] = useState<Error>();
+  const [ref, setRef] = useSharedRef<HTMLAnchorElement>(refProp);
+  const cache = useRouterCache();
+
+  usePrefetchOnView(
+    cache,
+    ref,
+    router?.route,
+    resolvedTo,
+    unstable_prefetchOnView,
+    router?.getElements,
+  );
+  const internalOnClick = () => {
+    const url = new URL(resolvedTo, window.location.href);
+    if (!isSameOrigin(url)) {
+      setRefused(otherOriginError(url));
+      return;
+    }
+    if (url.href !== window.location.href) {
+      const route = parseRoute(url);
+      preloadRouteModules(route.path);
+      dispatchChangeRoute(
+        changeRoute,
+        route,
+        {
+          shouldScroll: scroll ?? shouldScrollByDefault(url),
+          history: 'push',
+          url,
+          instant: unstable_instant,
+        },
+        startTransition,
+        // a click has no caller to reject to; the boundary shows the failure
+      ).catch(() => {});
+    } else if (url.hash && scroll !== false) {
+      scrollToHash(url.hash, 'auto', false);
+    }
+  };
+  const onClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    props.onClick?.(event);
+    if (event.defaultPrevented || isAltClick(event)) {
+      return;
+    }
+    if (props.target && props.target.toLowerCase() !== '_self') {
+      console.warn('[Link] `target` is discouraged. Use `<a>` for this case.');
+    }
+    if (props.download !== undefined && props.download !== null && props.download !== false) {
+      console.warn('[Link] `download` is discouraged. Use `<a>` for this case.');
+    }
+    event.preventDefault();
+    internalOnClick();
+  };
+  const onMouseEnter = unstable_prefetchOnEnter
+    ? (event: MouseEvent<HTMLAnchorElement>) => {
+        prefetchIfNotCurrent(
+          cache,
+          router?.route,
+          resolvedTo,
+          unstable_prefetchOnEnter,
+          router?.getElements,
+        );
+        props.onMouseEnter?.(event);
+      }
+    : props.onMouseEnter;
+  const navigationStatus = useMemo(() => ({ pending: isPending }), [isPending]);
+  if (refused) {
+    throw refused;
+  }
+  return (
+    <NavigationStatusContext value={navigationStatus}>
+      <a {...props} href={resolvedTo} onClick={onClick} onMouseEnter={onMouseEnter} ref={setRef}>
+        {children}
+      </a>
+    </NavigationStatusContext>
+  );
+}

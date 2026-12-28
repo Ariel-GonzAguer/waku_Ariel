@@ -1,0 +1,478 @@
+---
+slug: authentication
+title: Authentication
+description: Read a session, protect routes, and set cookies from server actions with the pieces Waku gives you.
+category: Integrations
+order: 20
+---
+
+## What Waku provides
+
+Waku does not ship an authentication system; that is a deliberate boundary (see [Use Cases](/guides/use-cases)). What it provides is enough to plug one in: request headers in server code, server actions for signing in and out, and middleware that sees every request and owns the response. This guide shows where each part of an auth flow goes, and the two places where the obvious approach does not work.
+
+The session itself can come from a library or, as in the code below, from a few lines over a signed cookie. Everything here is condensed from the [`nextjs-dashboard`](https://github.com/wakujs/waku-examples/tree/main/fs-router/nextjs-dashboard) example in the waku-examples repository, which runs the full flow end to end.
+
+## Reading the session
+
+The snippets use `cookie` to parse and serialize headers, `jose` to sign and
+verify the token, and the `MiddlewareHandler` type from `hono`. The cookie jar
+below imports `node:async_hooks`, whose declarations come from `@types/node`. The
+starter template includes none of them.
+
+```sh
+npm install cookie jose hono
+npm install --save-dev @types/node
+```
+
+Server code reads request cookies from `getRequest().headers`. Wrap that in one function and use it everywhere:
+
+```ts
+// ./src/lib/session.ts
+import * as cookie from 'cookie';
+import { jwtVerify } from 'jose';
+import { getEnv } from 'waku';
+import { getRequest } from 'waku/router/server';
+
+export type Session = { userId: string };
+
+// Resolve the key on first use, not at module scope: page modules are also
+// evaluated during `waku build`, where a runtime secret need not exist. And
+// never fall back silently — an unset secret would become a guessable key.
+// getEnv() is Waku's runtime-agnostic env access; process.env does not exist
+// on Cloudflare Workers or Deno. In development, put SESSION_SECRET in
+// .env.local, which the Waku CLI loads; in production, set it on the host.
+let secret: Uint8Array | undefined;
+const getSecret = () => {
+  if (!secret) {
+    const value = getEnv('SESSION_SECRET');
+    if (!value || value.length < 32) {
+      throw new Error('SESSION_SECRET must be set to at least 32 random characters.');
+    }
+    secret = new TextEncoder().encode(value);
+  }
+  return secret;
+};
+
+export const verifySessionToken = async (token: string | undefined): Promise<Session | null> => {
+  if (!token) {
+    return null;
+  }
+  // Resolve the key before the try: a missing secret is a deployment error and
+  // must surface, whereas a bad token is an ordinary "no session".
+  const key = getSecret();
+  try {
+    const { payload } = await jwtVerify(token, key);
+    return { userId: payload.sub! };
+  } catch {
+    return null;
+  }
+};
+
+export const auth = async (): Promise<Session | null> => {
+  const cookies = cookie.parseCookie(getRequest().headers.get('cookie') ?? '');
+  return verifySessionToken(cookies.session);
+};
+```
+
+`auth()` works anywhere the router runs your code: pages, layouts, slices, server functions and API route handlers. It does not work in a static render. Static pages and layouts are prerendered at build time, so anything that reads the session must be `render: 'dynamic'`; see [Sessions on static pages](#sessions-on-static-pages) for keeping the rest of the page static.
+
+## Protecting routes
+
+There are two different jobs here, and they go in two different places.
+
+**Authorization belongs in the data layer.** Every function that returns
+protected data, and every mutation, verifies the session before doing anything
+else:
+
+```ts
+// ./src/lib/session.ts (continued)
+export const requireSession = async (): Promise<Session> => {
+  const session = await auth();
+  if (!session) {
+    throw new Error('Unauthorized');
+  }
+  return session;
+};
+```
+
+```ts
+// ./src/lib/data.ts
+export async function fetchInvoices() {
+  await requireSession();
+  return sql`SELECT ...`;
+}
+```
+
+```ts
+// ./src/lib/actions.ts
+'use server';
+
+export async function deleteInvoice(id: string) {
+  await requireSession();
+  await sql`DELETE FROM invoices WHERE id = ${id}`;
+}
+```
+
+This is the boundary, and it has to be, because of how a route renders. Waku
+renders a route's layouts and its page as independent slots of one response. A
+`requestRedirect()` in a layout does not stop the page beneath it from rendering.
+Calling `unstable_cancelRender()` in that layout only stops its own render.
+With a check in the layout only, an unauthenticated request still gets the
+page's data:
+
+```
+GET /dashboard                     -> 307  Location: /login?callbackUrl=%2Fdashboard
+GET /RSC/R/dashboard.txt           -> 200  22,532 bytes, including every figure on the page
+```
+
+With `requireSession()` in the data functions, the same request carries error
+slots and nothing else. A server function is an endpoint of its own and an API
+route is outside every layout, so neither is covered by anything but its own
+check either.
+
+**The redirect is for people.** Put it in middleware, so that a signed-out
+visitor lands on the login page before anything renders. Match the route rather
+than the url, and build the redirect in the same shape as the request:
+
+```ts
+// ./src/middleware/auth.ts
+import * as cookie from 'cookie';
+import type { MiddlewareHandler } from 'hono';
+import {
+  unstable_formatRouterRequest as formatRouterRequest,
+  unstable_parseRouterRequest as parseRouterRequest,
+} from 'waku/router/server';
+import { verifySessionToken } from '../lib/session';
+
+const isProtected = (path: string) => path === '/dashboard' || path.startsWith('/dashboard/');
+
+const auth = (): MiddlewareHandler => async (c, next) => {
+  const route = parseRouterRequest(c.req.raw);
+  if (route && route.type !== 'slice' && route.path !== undefined && isProtected(route.path)) {
+    // Middleware runs before the router, so it reads the cookie from Hono.
+    const cookies = cookie.parseCookie(c.req.header('cookie') ?? '');
+    const session = await verifySessionToken(cookies.session);
+    if (!session) {
+      // Pass the requested route along so that signing in can return to it.
+      const callbackUrl = route.query ? `${route.path}?${route.query}` : route.path;
+      const location = formatRouterRequest(
+        c.req.raw,
+        '/login',
+        new URLSearchParams({ callbackUrl }).toString(),
+      );
+      if (location) {
+        // 303, so a form posted without JavaScript is not resent to /login
+        return c.redirect(location.pathname + location.search, 303);
+      }
+      // A call or a route request with a body has no redirect in its shape.
+      return c.body(null, 401);
+    }
+  }
+  await next();
+};
+
+export default auth;
+```
+
+In the default setup, Waku loads files in `src/middleware` automatically. With your own `src/waku.server.tsx`, pass them to the adapter; see [Middleware](/guides/middleware).
+
+In production, a route prerendered as `static` is served before middleware runs,
+so every page under `/dashboard` must be `render: 'dynamic'`, as anything that
+reads the session must be anyway. The login page can be static when it does not
+read the session on the server, but then it reads `callbackUrl` only on the
+client: without JavaScript the return path is lost. Make `/login` dynamic if
+signing in must return there without JavaScript.
+
+```tsx
+export const getConfig = async () => {
+  return {
+    render: 'dynamic',
+  } as const;
+};
+```
+
+An API route answers with a status instead:
+
+```ts
+// ./src/pages/_api/report.ts
+import { auth } from '../../lib/session';
+
+export async function GET() {
+  if (!(await auth())) {
+    return Response.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  // ...
+}
+```
+
+### Why the middleware matches routes
+
+If you are coming from a framework where route protection lives in middleware, the natural port is a Hono middleware that matches the path:
+
+```ts
+// This looks right and is not enough.
+if (c.req.path.startsWith('/dashboard') && !session) {
+  return c.redirect('/login');
+}
+```
+
+`c.req.path` only sees document requests. A client-side navigation to `/dashboard` requests `/RSC/R/dashboard.txt` instead, so the middleware never matches and the protected route's payload is served:
+
+```
+GET /dashboard                    -> 302  Location: /login
+GET /RSC/R/dashboard.txt?query=   -> 200  the rendered dashboard
+```
+
+A visitor with no session who clicks a `<Link to="/dashboard">` gets the page. The check passes the obvious manual test (loading the URL redirects) and fails on the path users actually take.
+
+`unstable_parseRouterRequest` reads either url as the route it addresses, which is why the middleware above matches `route.path`. Redirecting the RSC request to `/login` would then send the fetch a document, which the client fails to decode as a Flight payload, so `unstable_formatRouterRequest` builds the destination in the shape the caller asked for:
+
+```
+GET /dashboard             -> 303  Location: /login?callbackUrl=%2Fdashboard
+GET /RSC/R/dashboard.txt   -> 303  Location: /RSC/R/login.txt?query=callbackUrl%3D%252Fdashboard
+```
+
+A server function called from the client is addressed by its id, so it reports `{ type: 'call' }`. Its `path` and `query` are the route the call renders again if the function calls `requestRefresh()`. The client sends the page the function was called from, and the middleware above answers 401 to a call without a session when the reported route is protected. With JavaScript, that rejected call shows the nearest error boundary rather than the login page; catch the rejection where the client calls the function and navigate to `/login` there.
+
+A route request can also carry its params in the request body, though the router's client sends them in the url. `unstable_formatRouterRequest` returns `null` for it, as it does for a call, because a redirect would drop the body. The middleware answers 401 then, so a route request for a protected path never passes without a session.
+
+A route match is still an optimistic redirect, not a boundary. The caller chooses the route a call reports and can leave it out, and the function runs regardless of it, which is why the data layer checks for itself.
+
+## Signing in: setting a cookie from a server action
+
+Waku has no cookie-writing API. Server components and server functions can read the request; only middleware owns the response. Setting a cookie from a sign-in action therefore takes a small bridge: a request-scoped jar that the action writes into and middleware empties onto the response.
+
+```ts
+// ./src/lib/cookie-jar.ts
+import { AsyncLocalStorage } from 'node:async_hooks';
+import * as cookie from 'cookie';
+
+type CookieJar = { setCookies: string[] };
+
+const storage = new AsyncLocalStorage<CookieJar>();
+
+export const runWithCookieJar = <T>(fn: () => Promise<T>) => storage.run({ setCookies: [] }, fn);
+
+export const getCookieJar = () => storage.getStore();
+
+export const queueSetCookie = (value: string) => {
+  const jar = storage.getStore();
+  if (!jar) {
+    throw new Error('No cookie jar in scope. Is the cookies middleware registered?');
+  }
+  jar.setCookies.push(value);
+};
+
+export const readPendingCookie = (name: string): string | undefined => {
+  const queued = storage.getStore()?.setCookies ?? [];
+  for (let i = queued.length - 1; i >= 0; i -= 1) {
+    const parsed = cookie.parseSetCookie(queued[i]!);
+    if (parsed?.name === name) {
+      return parsed.value;
+    }
+  }
+  return undefined;
+};
+```
+
+```ts
+// ./src/middleware/cookies.ts
+import type { MiddlewareHandler } from 'hono';
+import { getCookieJar, runWithCookieJar } from '../lib/cookie-jar';
+
+const cookies = (): MiddlewareHandler => {
+  return async (c, next) => {
+    await runWithCookieJar(async () => {
+      await next();
+      for (const value of getCookieJar()?.setCookies ?? []) {
+        c.header('set-cookie', value, { append: true });
+      }
+    });
+  };
+};
+
+export default cookies;
+```
+
+The sign-in action verifies the credentials, queues the cookie, and redirects:
+
+```ts
+// ./src/lib/session.ts (continued)
+import { SignJWT } from 'jose';
+import { queueSetCookie } from './cookie-jar';
+
+export const signIn = async (userId: string) => {
+  const token = await new SignJWT({})
+    .setProtectedHeader({ alg: 'HS256' })
+    .setSubject(userId)
+    .setExpirationTime('7d')
+    .sign(getSecret());
+
+  queueSetCookie(
+    cookie.stringifySetCookie({
+      name: 'session',
+      value: token,
+      httpOnly: true,
+      path: '/',
+      sameSite: 'lax',
+      // Secure by default; only plain-http local development opts out. Do not
+      // key this on NODE_ENV === 'production': Cloudflare Workers set no NODE_ENV.
+      secure: getEnv('NODE_ENV') !== 'development',
+      maxAge: 60 * 60 * 24 * 7,
+    }),
+  );
+};
+```
+
+```ts
+// ./src/lib/actions.ts
+'use server';
+
+import { requestRedirect } from 'waku/router/server';
+import { signIn } from './session';
+import { verifyPassword } from './users';
+
+export async function authenticate(prevState: string | undefined, formData: FormData) {
+  const user = await verifyPassword(
+    String(formData.get('email')),
+    String(formData.get('password')),
+  );
+  if (!user) {
+    return 'Invalid credentials.';
+  }
+  await signIn(user.id);
+  requestRedirect(dashboardPath(String(formData.get('redirectTo') ?? '')));
+  return;
+}
+
+const dashboardPath = (url: string) => {
+  try {
+    const { origin, pathname, search } = new URL(url, 'http://localhost');
+    if (origin === 'http://localhost' && /^\/dashboard(\/|$)/.test(pathname)) {
+      return `${pathname}${search}` as Parameters<typeof requestRedirect>[0];
+    }
+  } catch {
+    // Not a URL at all.
+  }
+  return '/dashboard';
+};
+```
+
+The login form reads `callbackUrl` from `useRouter().query` and posts it back in a
+hidden `redirectTo` field. Anyone can change that value, so `dashboardPath`
+validates it against same-origin paths under `/dashboard` before asserting its
+route type.
+
+The browser applies the response's cookie and follows the redirect in a new
+request. Without JavaScript, the form POST receives HTTP `303`, so the destination
+is requested with `GET` and the new cookie.
+
+### Reading a queued cookie in the same request
+
+If an action reads the session after changing it, or rerenders the current route
+in the same request, `getRequest().headers` contains the incoming cookies. For
+those cases, `readPendingCookie` lets `auth()` prefer a cookie queued in the
+request over the one from the headers:
+
+```ts
+import { readPendingCookie } from './cookie-jar';
+
+export const auth = async (): Promise<Session | null> => {
+  const pending = readPendingCookie('session');
+  if (pending !== undefined) {
+    return verifySessionToken(pending || undefined);
+  }
+  const cookies = cookie.parseCookie(getRequest().headers.get('cookie') ?? '');
+  return verifySessionToken(cookies.session);
+};
+```
+
+An empty pending value is a cookie being cleared, which is why it verifies as no session.
+
+### What does not work
+
+A cookie cannot be set once the response has started streaming: its headers are already sent, and a cookie queued after that is lost without an error. A component below a suspended boundary can render that late. Queue cookies from a server function, which runs before the response starts. Calling Hono's `c.header()` from server code, with `hono/context-storage` making the context reachable, has the same limit.
+
+## Signing out
+
+Queue an expired cookie and request a redirect. The browser clears the cookie
+before requesting the destination:
+
+```ts
+export const signOut = () => {
+  queueSetCookie(
+    cookie.stringifySetCookie({
+      name: 'session',
+      value: '',
+      httpOnly: true,
+      path: '/',
+      sameSite: 'lax',
+      maxAge: 0,
+    }),
+  );
+};
+```
+
+```tsx
+<form
+  action={async () => {
+    'use server';
+    signOut();
+    requestRedirect('/');
+    return;
+  }}
+>
+  <button>Sign out</button>
+</form>
+```
+
+## Sessions on static pages
+
+A page that reads the session cannot be prerendered, but a page that merely _shows_ something session-dependent can be. Put the session-dependent part in a lazy dynamic [slice](https://waku.gg/#slices): the page is built once, and the slice is rendered per request with the request's cookies.
+
+```tsx
+// ./src/pages/_slices/account-menu.tsx
+import { auth } from '../../lib/session';
+
+export default async function AccountMenu() {
+  const session = await auth();
+  return session ? <a href="/account">Account</a> : <a href="/login">Sign in</a>;
+}
+
+export const getConfig = async () => {
+  return {
+    render: 'dynamic',
+  } as const;
+};
+```
+
+```tsx
+// ./src/pages/index.tsx
+import { Slice } from 'waku';
+
+export default async function HomePage() {
+  return (
+    <>
+      <Slice id="account-menu" lazy fallback={<span />} />
+      {/* the rest of the page is static */}
+    </>
+  );
+}
+
+export const getConfig = async () => {
+  return {
+    render: 'static',
+  } as const;
+};
+```
+
+Keep session reads as far down the tree as they can go. A root layout that reads the session makes every page dynamic.
+
+## Choosing a library
+
+The code above is a complete, small session, and it is a reasonable place to stop for an app with a password form. If you want OAuth providers, email links, or session storage, any framework-agnostic library fits the same shape: it verifies credentials in a server action or API route, and it needs `auth()` to read its cookie. Writing one depends on where it runs: a server action needs the cookie jar above, while an API route can return the library's own `Response` unchanged, `Set-Cookie` and all. [Auth.js](https://authjs.dev) (`@auth/core`, not a framework wrapper) and [Better Auth](https://www.better-auth.com) are two options. A library that is built on another framework's internals, such as one that imports that framework's request or header helpers, will not port.
+
+## Runtime notes
+
+The cookie jar uses `AsyncLocalStorage`, which Waku itself already depends on, so it runs wherever Waku runs: Node.js, Bun, Deno, and Cloudflare Workers with the `nodejs_als` compatibility flag that the [Cloudflare guide](/guides/cloudflare) sets. Keep the jar request-scoped and small; it exists only to carry headers from where they are decided to where they are written.
+Read configuration through `getEnv` from `waku` rather than `process.env`, which Node.js provides and the other runtimes do not.

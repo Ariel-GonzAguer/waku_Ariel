@@ -1,0 +1,27 @@
+---
+slug: performance-tracks
+title: Server Components Performance Tracks
+description: View React's Server Components performance tracks for a Waku app in Chrome DevTools, and what to check when component spans do not appear.
+category: Advanced Setup
+order: 30
+---
+
+## What They Are
+
+React can emit [Server Components performance tracks](https://react.dev/reference/dev-tools/react-performance-tracks) — timing for how long each server component took to render, shown as a dedicated **Server Components** track in the Chrome DevTools Performance panel. Waku wires this up in the dev server, so there is nothing to configure.
+
+## Viewing the Track
+
+1. Run your app in development with `waku dev`.
+2. Open the page in Chrome and open DevTools.
+3. Go to the **Performance** panel and click **Record and reload**.
+4. Once the page has finished rendering, stop the recording.
+5. Find the **Server Components** track. Each server component appears as a named entry with its render duration, and nested `await`s show up as a staircase.
+
+Both the initial SSR render and later client navigations contribute entries.
+
+## If Component Spans Do Not Appear
+
+This feature relies on React development internals: in development, Waku sends React's debug information for each RSC payload to the browser, which builds the track from it. Mismatched versions are the usual cause of missing spans, so keep `react`, `react-dom`, and `react-server-dom-webpack` at the same version, the one in Waku's `peerDependencies` (currently `~19.3.1`).
+
+This is a development-only, best-effort aid; it has no effect on production builds.

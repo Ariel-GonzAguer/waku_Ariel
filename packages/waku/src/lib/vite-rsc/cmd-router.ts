@@ -6,10 +6,7 @@ import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SRC_PAGES } from '../constants.js';
-import {
-  detectFsRouterUsage,
-  generateFsRouterTypes,
-} from '../vite-plugins/fs-router-typegen.js';
+import { detectFsRouterUsage, generateFsRouterTypes } from '../vite-plugins/fs-router-typegen.js';
 import { loadConfig, loadDotEnv } from './loader.js';
 
 loadDotEnv();
@@ -20,6 +17,7 @@ export async function runRouter(subCommand: string | undefined) {
   } else {
     if (subCommand) {
       console.error('Unknown router subcommand:', subCommand);
+      process.exitCode = 1;
     }
     console.log(`
 Usage: waku router <subcommand>
@@ -30,7 +28,7 @@ Subcommands:
   }
 }
 
-async function runTypegen() {
+const runTypegen = async () => {
   const config = await loadConfig();
   const srcDir = join(process.cwd(), config.srcDir);
   const pagesDir = join(srcDir, SRC_PAGES);
@@ -45,7 +43,7 @@ async function runTypegen() {
     process.exit(1);
   }
 
-  const result = await generateFsRouterTypes(pagesDir);
+  const result = await generateFsRouterTypes(srcDir);
   if (!result) {
     console.error('Failed to generate types (no page files found)');
     process.exit(1);
@@ -54,4 +52,4 @@ async function runTypegen() {
   const outputFile = join(srcDir, 'pages.gen.ts');
   await writeFile(outputFile, result, 'utf-8');
   console.log(`Generated ${outputFile}`);
-}
+};

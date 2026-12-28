@@ -18,7 +18,7 @@ const DEFAULT_BODY_LIMIT_MAX_SIZE = 100 * 1024 * 1024;
 
 export default createServerEntryAdapter(
   (
-    { processRequest, processBuild, config, isBuild, notFoundHtml },
+    { processRequest, processBuild, immutableFiles, config, isBuild },
     options?: {
       bodyLimit?: Parameters<typeof bodyLimit>[0] | false;
       middlewareFns?: ((opts: { app: Hono }) => MiddlewareHandler)[];
@@ -31,30 +31,33 @@ export default createServerEntryAdapter(
       middlewareModules = {},
     } = options || {};
     const app = new Hono();
-    app.notFound((c) => {
-      if (notFoundHtml) {
-        return c.html(notFoundHtml, 404);
-      }
-      return c.text('404 Not Found', 404);
-    });
     if (isBuild) {
       app.use(
         `${config.basePath}*`,
         serveStatic({
           root: path.join(config.distDir, DIST_PUBLIC),
           rewriteRequestPath: (path) => path.slice(config.basePath.length - 1),
+          onFound: (_path, c) => {
+            const isRangeNotSatisfiable = c.res.headers
+              .get('content-range')
+              ?.startsWith('bytes */');
+            if (
+              !isRangeNotSatisfiable &&
+              immutableFiles.has(c.req.path.slice(config.basePath.length))
+            ) {
+              c.res.headers.set('cache-control', 'public, immutable, max-age=31536000');
+            }
+          },
         }),
       );
     }
     if (bodyLimitOptions !== false) {
-      app.use(
-        bodyLimit(bodyLimitOptions ?? { maxSize: DEFAULT_BODY_LIMIT_MAX_SIZE }),
-      );
+      app.use(bodyLimit(bodyLimitOptions ?? { maxSize: DEFAULT_BODY_LIMIT_MAX_SIZE }));
     }
     for (const middlewareFn of middlewareFns) {
       app.use(middlewareFn({ app }));
     }
-    app.use(middlewareRunner(middlewareModules as never, { app }));
+    app.use(middlewareRunner(middlewareModules, { app }));
     app.use(rscMiddleware({ processRequest }));
     const buildOptions: BuildOptions = {
       distDir: config.distDir,

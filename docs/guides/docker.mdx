@@ -19,7 +19,7 @@ Make sure Docker is installed on your machine. This guide assumes an npm-based W
 Create a `Dockerfile` in your project root:
 
 ```dockerfile
-FROM node:22-alpine AS builder
+FROM node:24-alpine AS builder
 
 WORKDIR /app
 
@@ -29,7 +29,7 @@ RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM node:22-alpine AS runner
+FROM node:24-alpine AS runner
 
 WORKDIR /app
 ENV NODE_ENV=production
@@ -47,7 +47,7 @@ CMD ["npm", "run", "start"]
 This Dockerfile uses Docker's [multi-stage build](https://docs.docker.com/build/building/multi-stage/) pattern:
 
 - the `builder` stage installs all dependencies and runs `npm run build`
-- the `runner` stage installs production dependencies and copies only the built `dist` output
+- the `runner` stage installs production dependencies and copies only the built `dist` output. If your server reads files from `./private` at runtime, copy that folder too: `COPY --from=builder /app/private ./private`
 - the container starts the app with `npm run start`
 
 A health check command can be optionally included at the end of the Dockerfile. An example would be:

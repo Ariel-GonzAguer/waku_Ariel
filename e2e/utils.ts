@@ -12,12 +12,18 @@ import {
 import { createRequire } from 'node:module';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { error, info } from '@actions/core';
+import { info, notice, warning } from '@actions/core';
 import { test as basicTest, expect } from '@playwright/test';
 import type { ConsoleMessage, Page } from '@playwright/test';
+
+declare global {
+  var __WAKU_RSC_RELOAD_LISTENERS__: (() => void)[] | undefined;
+  var __WAKU_REFETCH_RSC__: (() => void) | undefined;
+  var __WAKU_TEST_FETCH_BODIES_BY_URL__: Map<string, Promise<string | undefined>> | undefined;
+}
 
 const execAsync = promisify(exec);
 
@@ -37,8 +43,9 @@ export type TestOptions = {
 export const getAvailablePort = async (): Promise<number> => {
   // Start above 10080 to avoid browser-unsafe ports (e.g. 6665-6669, 10080)
   // that Chromium/Firefox refuse to connect to with ERR_UNSAFE_PORT.
+  // Stay below the ephemeral ports, where Windows services listen. Linux starts them at 32768.
   const MIN_PORT = 10100;
-  const MAX_PORT = 60000;
+  const MAX_PORT = 32768;
   const port = MIN_PORT + Math.floor(Math.random() * (MAX_PORT - MIN_PORT));
   return new Promise((resolve) => {
     const server = createServer();
@@ -75,6 +82,59 @@ export const waitForPortReady = async (port: number): Promise<void> =>
     tryConnect();
   });
 
+// localhost can resolve to an address this machine cannot use (::1 with IPv6
+// off), so happy eyeballs reports that failure alongside the real refusal.
+const UNUSABLE_ADDRESS_CODES = new Set([
+  'EADDRNOTAVAIL',
+  'EAFNOSUPPORT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+]);
+
+const isConnectionRefused = (err: NodeJS.ErrnoException): boolean => {
+  const codes = (err instanceof AggregateError ? err.errors : [err]).map(
+    (e: NodeJS.ErrnoException) => e.code,
+  );
+  return (
+    codes.includes('ECONNREFUSED') &&
+    codes.every(
+      (code) => code === 'ECONNREFUSED' || (code !== undefined && UNUSABLE_ADDRESS_CODES.has(code)),
+    )
+  );
+};
+
+const waitForPortClosed = async (port: number): Promise<void> =>
+  new Promise((resolve, reject) => {
+    const start = Date.now();
+    const retry = (reason: string) => {
+      if (Date.now() - start >= PORT_WAIT_TIMEOUT_MS) {
+        reject(new Error(`Timeout while waiting for port ${port} to close: ${reason}`));
+        return;
+      }
+      setTimeout(tryConnect, 50);
+    };
+    const tryConnect = () => {
+      const socket = createConnection(port);
+      socket.setTimeout(1000, () => {
+        socket.destroy();
+        retry('connection attempt timed out');
+      });
+      socket.once('connect', () => {
+        socket.destroy();
+        retry('still accepting connections');
+      });
+      socket.once('error', (err) => {
+        socket.destroy();
+        if (isConnectionRefused(err)) {
+          resolve();
+        } else {
+          retry(err.message);
+        }
+      });
+    };
+    tryConnect();
+  });
+
 export const runShell = (command: string, cwd: string): ChildProcess =>
   spawn(command, {
     cwd,
@@ -104,20 +164,18 @@ const unexpectedErrors: RegExp[] = [
 export const ignoreErrors: RegExp[] = [
   /ExperimentalWarning: Custom ESM Loaders is an experimental feature and might change at any time/,
   /npm warn Unknown env config "verify-deps-before-run"\. This will stop working in the next major version of npm\./,
-  /^(Error during rendering: )?Error: Unexpected error\s+at ThrowsComponent/,
-  /^(Error during rendering: )?Error: Intentional render error\s+at ErrorRender/,
+  /^(Error during rendering: )?Error: Unexpected error(\\n|\s)+at ThrowsComponent/,
+  /^(Error during rendering: )?Error: Intentional render error(\\n|\s)+at ErrorRender/,
   /^Error: Input is required\b/,
-  /^(Error during rendering: )?Error: 401 Unauthorized\s+at CheckIfAccessDenied/,
-  /^(Error during rendering: )?Error: Not Found\s+at SyncPage/,
-  /^(Error during rendering: )?Error: Not Found\s+at AsyncPage/,
-  /^(Error during rendering: )?Error: Not Found\s+at info/,
-  /^(Error during rendering: )?Error: Not Found\s+at createCustomError/,
-  /^(Error during rendering: )?Error: Redirect\s+at info/,
-  /^(Error during rendering: )?Error: Redirect\s+at createCustomError/,
+  /^(Error during rendering: )?Error: 401 Unauthorized(\\n|\s)+at CheckIfAccessDenied/,
+  /^(Error during rendering: )?Error: Not Found(\\n|\s)+at SyncPage/,
+  /^(Error during rendering: )?Error: Not Found(\\n|\s)+at AsyncPage/,
+  /^(Error during rendering: )?Error: Not Found(\\n|\s)+at info/,
+  /^(Error during rendering: )?Error: Redirect(\\n|\s)+at info/,
   // FIXME Is this too general and miss meaningful errors?
   /^(Error during rendering: )?\[Error: An error occurred in the Server Components render\./,
   // XXX Is it okay to ignore this error?
-  /^Error: pathname must start with basePath: \/favicon\.ico\s+at removeBase/,
+  /^Error: pathname must start with basePath: \/favicon\.ico(\\n|\s)+at removeBase/,
 ];
 
 export function debugChildProcess(cp: ChildProcess, sourceFile: string) {
@@ -136,18 +194,51 @@ export function debugChildProcess(cp: ChildProcess, sourceFile: string) {
     if (ignoreErrors.some((re) => re.test(str))) {
       return;
     }
-    error(`stderr: ${str}`, {
+    // Reserve error annotations for failed tests; stderr can be intentional.
+    warning(`stderr: ${str}`, {
       title: 'Child Process Error',
       file: sourceFile,
     });
   });
 }
 
-export const test = basicTest.extend<
-  Omit<TestOptions, 'mode'>,
-  Pick<TestOptions, 'mode'>
->({
+// Experimental React starts a same-document navigation with info
+// 'react-transition' after a transition has been pending for 100ms. WebKit
+// accepts that policy check and then never commits it, so Playwright waits
+// forever on the next locator action. Repeating the current history entry
+// makes WebKit emit the commit. Stable and canary builds accept the indicator
+// option and never call it, so this stays off for those versions.
+const reactDomVersion = (
+  createRequire(fileURLToPath(new URL('../packages/waku/package.json', import.meta.url)))(
+    'react-dom/package.json',
+  ) as { version: string }
+).version;
+const flushExperimentalTransitionNavigation = reactDomVersion.includes('experimental');
+const flushReactTransitionNavigation = () => {
+  if (!window.navigation) {
+    return;
+  }
+  let reactTransition = false;
+  window.navigation.addEventListener('navigate', (event) => {
+    reactTransition = event.info === 'react-transition';
+  });
+  window.navigation.addEventListener('navigatesuccess', () => {
+    if (!reactTransition) {
+      return;
+    }
+    reactTransition = false;
+    window.history.replaceState(window.history.state, '', window.location.href);
+  });
+};
+
+export const test = basicTest.extend<Omit<TestOptions, 'mode'>, Pick<TestOptions, 'mode'>>({
   mode: ['DEV', { option: true, scope: 'worker' }],
+  context: async ({ context }, contextUse) => {
+    if (flushExperimentalTransitionNavigation) {
+      await context.addInitScript(flushReactTransitionNavigation);
+    }
+    await contextUse(context);
+  },
   page: async ({ page }, pageUse, testInfo) => {
     const callback = (msg: ConsoleMessage) => {
       if (unexpectedErrors.some((re) => re.test(msg.text()))) {
@@ -157,20 +248,54 @@ export const test = basicTest.extend<
     };
     page.on('console', callback);
     await pageUse(page);
+    if (testInfo.status !== testInfo.expectedStatus) {
+      const requests = await page.requests().catch(() => []);
+      notice(
+        JSON.stringify({
+          url: page.url(),
+          requests: requests
+            .filter((r) => r.failure() || r.timing().responseEnd < 0)
+            .slice(-10)
+            .map((r) => ({
+              type: r.resourceType(),
+              method: r.method(),
+              url: r.url(),
+              failure: r.failure()?.errorText,
+              responseStarted: r.timing().responseStart >= 0,
+            })),
+        }),
+        { title: `Browser requests: ${testInfo.title}`, file: testInfo.file },
+      );
+    }
     page.off('console', callback);
   },
 });
+
+// Vite's temporary port-availability listeners can pass the TCP check.
+const waitForServerReadyMessage = async (cp: ChildProcess) => {
+  const readyMessage = 'ready: Listening on ';
+  let output = '';
+  let ready = false;
+  const onOutput = (data: Buffer) => {
+    output += data.toString();
+    ready ||= output.includes(readyMessage);
+    output = output.slice(-readyMessage.length);
+  };
+  cp.stdout?.on('data', onOutput);
+  try {
+    await expect.poll(() => ready, { timeout: PORT_WAIT_TIMEOUT_MS }).toBe(true);
+  } finally {
+    cp.stdout?.off('data', onOutput);
+  }
+};
 
 export const prepareNormalSetup = (
   fixtureName: string,
   { fixtureDir: fixtureDirOverride }: { fixtureDir?: string } = {},
 ) => {
-  const waku = fileURLToPath(
-    new URL('../packages/waku/dist/cli.js', import.meta.url),
-  );
+  const waku = fileURLToPath(new URL('../packages/waku/dist/cli.js', import.meta.url));
   const fixtureDir =
-    fixtureDirOverride ??
-    fileURLToPath(new URL('./fixtures/' + fixtureName, import.meta.url));
+    fixtureDirOverride ?? fileURLToPath(new URL('./fixtures/' + fixtureName, import.meta.url));
   let built = false;
   let buildResult: { stdout: string; stderr: string } | undefined;
   const startApp = async (
@@ -210,9 +335,13 @@ export const prepareNormalSetup = (
       cp.stdout?.on('data', (data) => callback(data.toString()));
       cp.stderr?.on('data', (data) => callback(data.toString()));
     }
+    if (!options?.cmd && mode !== 'STATIC') {
+      await waitForServerReadyMessage(cp);
+    }
     await waitForPortReady(port);
     const stopApp = async () => {
       await terminate(cp);
+      await waitForPortClosed(port);
     };
     return { port, stopApp, fixtureDir, buildResult };
   };
@@ -230,9 +359,7 @@ const patchMonorepoPackageJson = (standaloneDir: string) => {
   if (!existsSync(packagesDir)) {
     return;
   }
-  const rootPackageJson = JSON.parse(
-    readFileSync(join(standaloneDir, 'package.json'), 'utf8'),
-  );
+  const rootPackageJson = JSON.parse(readFileSync(join(standaloneDir, 'package.json'), 'utf8'));
   const reactVersion = rootPackageJson.dependencies.react;
   if (!reactVersion) {
     return;
@@ -258,6 +385,35 @@ const patchMonorepoPackageJson = (standaloneDir: string) => {
   }
 };
 
+// pnpm 11 ignores package.json `pnpm.overrides`. Standalone installs need the
+// same block from the repo's pnpm-workspace.yaml, plus the packed waku tarball.
+const readPnpmWorkspaceOverrides = async (): Promise<Record<string, string>> => {
+  const { stdout } = await execAsync('pnpm config list --json --location project', {
+    cwd: fileURLToPath(new URL('..', import.meta.url)),
+    timeout: EXEC_TIMEOUT_MS,
+  });
+  return JSON.parse(stdout).overrides ?? {};
+};
+
+const writePnpmWorkspaceFile = (
+  standaloneDir: string,
+  overrides: Record<string, string>,
+  workspaces: unknown,
+) => {
+  const lines = ['linkWorkspacePackages: true'];
+  if (Array.isArray(workspaces) && workspaces.length > 0) {
+    lines.push('packages:');
+    for (const pattern of workspaces) {
+      lines.push(`  - ${JSON.stringify(String(pattern))}`);
+    }
+  }
+  lines.push('overrides:');
+  for (const [key, value] of Object.entries(overrides)) {
+    lines.push(`  ${JSON.stringify(key)}: ${JSON.stringify(value)}`);
+  }
+  writeFileSync(join(standaloneDir, 'pnpm-workspace.yaml'), `${lines.join('\n')}\n`);
+};
+
 export const makeTempDir = (prefix: string): string => {
   // GitHub Action on Windows doesn't support mkdtemp on global temp dir,
   // Which will cause files in `src` folder to be empty. I don't know why
@@ -267,12 +423,8 @@ export const makeTempDir = (prefix: string): string => {
 
 export const prepareStandaloneSetup = (fixtureName: string) => {
   const wakuDir = fileURLToPath(new URL('../packages/waku', import.meta.url));
-  const { version } = createRequire(import.meta.url)(
-    join(wakuDir, 'package.json'),
-  );
-  const fixtureDir = fileURLToPath(
-    new URL('./fixtures/' + fixtureName, import.meta.url),
-  );
+  const { version } = createRequire(import.meta.url)(join(wakuDir, 'package.json'));
+  const fixtureDir = fileURLToPath(new URL('./fixtures/' + fixtureName, import.meta.url));
   const standaloneDirMap = new Map<'npm' | 'pnpm' | 'yarn', string>();
   const builtModeMap = new Map<'npm' | 'pnpm' | 'yarn', 'PRD' | 'STATIC'>();
   const startApp = async (
@@ -284,9 +436,7 @@ export const prepareStandaloneSetup = (fixtureName: string) => {
       if (!standaloneDir) {
         throw new Error('standaloneDir is not set');
       }
-      return packageManager !== 'pnpm'
-        ? standaloneDir
-        : join(standaloneDir, packageDir);
+      return packageManager !== 'pnpm' ? standaloneDir : join(standaloneDir, packageDir);
     };
     let standaloneDir = standaloneDirMap.get(packageManager);
     if (!standaloneDir) {
@@ -294,10 +444,12 @@ export const prepareStandaloneSetup = (fixtureName: string) => {
       standaloneDirMap.set(packageManager, standaloneDir);
       const copyLabel = `[e2e] copy fixture (${fixtureName})`;
       console.time(copyLabel);
+      const excludedDirNames = new Set(['node_modules', 'dist']);
       cpSync(fixtureDir, standaloneDir, {
-        filter: (src) => {
-          return !src.includes('node_modules') && !src.includes('dist');
-        },
+        filter: (src) =>
+          relative(fixtureDir, src)
+            .split(sep)
+            .every((part) => !excludedDirNames.has(part)),
         recursive: true,
       });
       console.timeEnd(copyLabel);
@@ -310,14 +462,11 @@ export const prepareStandaloneSetup = (fixtureName: string) => {
       console.timeEnd(packLabel);
       const wakuPackageTgz = join(standaloneDir, `waku-${version}.tgz`);
       const rootPkg = JSON.parse(
-        readFileSync(
-          fileURLToPath(new URL('../package.json', import.meta.url)),
-          'utf8',
-        ),
+        readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'),
       );
-      const pnpmOverrides = {
-        ...rootPkg.pnpm?.overrides,
-        ...rootPkg.pnpmOverrides, // Do we need this?
+      const pnpmOverrides: Record<string, string> = {
+        vite: createRequire(join(wakuDir, 'package.json'))('vite/package.json').version as string,
+        ...(await readPnpmWorkspaceOverrides()),
         waku: `file:${wakuPackageTgz}`,
       };
       for (const file of readdirSync(standaloneDir, {
@@ -341,7 +490,8 @@ export const prepareStandaloneSetup = (fixtureName: string) => {
                 break;
               }
               case 'pnpm': {
-                pkg.pnpm = { overrides: pnpmOverrides };
+                // pnpm 11 reads overrides from pnpm-workspace.yaml, not package.json.
+                writePnpmWorkspaceFile(standaloneDir, pnpmOverrides, pkg.workspaces);
                 break;
               }
               case 'yarn': {
@@ -398,10 +548,14 @@ export const prepareStandaloneSetup = (fixtureName: string) => {
     // Assuming all commands support -p for port
     const cp = runShell(`${cmd} -p ${port}`, join(standaloneDir, packageDir));
     debugChildProcess(cp, fileURLToPath(import.meta.url));
+    if (mode !== 'STATIC') {
+      await waitForServerReadyMessage(cp);
+    }
     await waitForPortReady(port);
     const stopApp = async () => {
       builtModeMap.delete(packageManager);
       await terminate(cp);
+      await waitForPortClosed(port);
     };
     return { port, stopApp, standaloneDir };
   };
@@ -423,13 +577,36 @@ export async function waitForHydration(page: Page) {
   );
 }
 
+// Chromium can discard no-store streamed bodies before Playwright reads them.
+export async function createFetchResponseReader(page: Page) {
+  await page.addInitScript(() => {
+    const bodiesByUrl = new Map<string, Promise<string | undefined>>();
+    globalThis.__WAKU_TEST_FETCH_BODIES_BY_URL__ = bodiesByUrl;
+    const fetchFn = window.fetch;
+    window.fetch = (...args) => {
+      const input = args[0];
+      const url = new URL(input instanceof Request ? input.url : input, window.location.href).href;
+      const responsePromise = fetchFn(...args);
+      bodiesByUrl.set(
+        url,
+        responsePromise.then((response) => response.clone().text()).catch(() => undefined),
+      );
+      return responsePromise;
+    };
+  });
+  return (url: string) =>
+    page.evaluate(async (url) => {
+      const body = await globalThis.__WAKU_TEST_FETCH_BODIES_BY_URL__?.get(url);
+      if (body === undefined) {
+        throw new Error(`No fetch response body for ${url}`);
+      }
+      return body;
+    }, url);
+}
+
 // In WebKit + react@experimental, locator-based assertions can hang while
 // Playwright waits for navigation to settle. This polls DOM text directly.
-export const waitForSelectorText = async (
-  page: Page,
-  selector: string,
-  text: string,
-) => {
+export const waitForSelectorText = async (page: Page, selector: string, text: string) => {
   await expect
     .poll(
       async () =>

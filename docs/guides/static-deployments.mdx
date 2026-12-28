@@ -21,7 +21,7 @@ Do not use a static-only deployment if the app needs request-time behavior:
 
 - dynamic routes without `staticPaths`
 - dynamic API routes
-- server actions
+- server functions
 - per-request cookies, headers, authentication, or personalization
 - middleware that must run for deployed requests
 - redirects or rewrites that must be decided at request time
@@ -49,7 +49,7 @@ Dynamic segments need `staticPaths` so Waku knows which concrete URLs to emit:
 
 ```tsx
 // src/pages/blog/[slug].tsx
-export default async function BlogPost({ slug }: { slug: string }) {
+export default async function BlogPost({ params: { slug } }: { params: { slug: string } }) {
   return <article>...</article>;
 }
 
@@ -69,14 +69,14 @@ export const getConfig = async () => {
   return {
     render: 'static',
     staticPaths: [
-      ['guides', 'getting-started'],
+      ['guides', 'quick-start'],
       ['reference', 'configuration'],
     ],
   } as const;
 };
 ```
 
-API routes are dynamic by default. If an API route produces a build-time resource, mark it static too:
+API routes are dynamic by default. If an API route produces a build-time resource, mark it static too. Only the body is written; the host serves the file with a content type inferred from its extension, so keep one in the file name:
 
 ```ts
 // src/pages/_api/rss.xml.ts
@@ -137,11 +137,12 @@ Some platform adapters can generate platform-specific static deployment output. 
 import { fsRouter } from 'waku';
 import adapter from 'waku/adapters/vercel';
 
-export default adapter(
-  fsRouter(import.meta.glob('./**/*.{tsx,ts}', { base: './pages' })),
-  { static: true },
-);
+export default adapter(fsRouter(import.meta.glob('./pages/**/*.{tsx,ts}')), {
+  static: true,
+});
 ```
+
+A static deployment runs middleware only in `waku dev`. A custom `src/waku.server.tsx` doesn't load `src/middleware` on its own; see [Middleware](/guides/middleware).
 
 Use the adapter for your platform:
 

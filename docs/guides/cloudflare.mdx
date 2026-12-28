@@ -10,7 +10,7 @@ order: 10
 
 Waku comes "out of the box" with a custom adapter for [Cloudflare Workers](https://developers.cloudflare.com/workers/).
 
-Create your project with `npm create waku@latest -- --example https://github.com/wakujs/waku-examples/tree/main/fs-router/cloudflare` to use the starter example for Cloudflare Workers.
+Create your project with `npm create waku@latest -- --example fs-router/cloudflare` to use the starter example for Cloudflare Workers.
 
 Then use these commands:
 
@@ -23,13 +23,15 @@ Then use these commands:
 
 Waku integrates with Cloudflare Workers via [`@cloudflare/vite-plugin`](https://developers.cloudflare.com/workers/vite-plugin/). This plugin runs your code in the actual Cloudflare workerd runtime during both development and build, so Cloudflare bindings (D1, KV, etc.) work without additional shims.
 
-> `@cloudflare/vite-plugin` is optional. If you don't need Cloudflare-specific features like D1, KV, or other bindings, you can deploy to Cloudflare Workers without it; just use `waku/adapters/cloudflare` in your `src/waku.server.tsx`.
+> `@cloudflare/vite-plugin` is optional. If you don't need Cloudflare-specific features like D1, KV, or other bindings, you can deploy to Cloudflare Workers without it; just use `waku/adapters/cloudflare` in your `src/waku.server.tsx`. Without the plugin, `waku build` writes the configuration that Wrangler deploys, and copies only `name`, `compatibility_date` and `compatibility_flags` from your Wrangler configuration file. Other settings, such as `routes`, `workers_dev`, `vars` or bindings, are not deployed, so install the plugin if you need them.
 
-Install `@cloudflare/vite-plugin` and [`wrangler`](https://www.npmjs.com/package/wrangler) as development dependencies:
+Install `@cloudflare/vite-plugin` v1 and [`wrangler`](https://www.npmjs.com/package/wrangler) as development dependencies:
 
 ```sh
-npm install --save-dev @cloudflare/vite-plugin wrangler
+npm install --save-dev @cloudflare/vite-plugin@1 wrangler
 ```
+
+> Waku doesn't support `@cloudflare/vite-plugin` v2 yet. v2 reads `cloudflare.config.ts` instead of `wrangler.jsonc`, builds into `.cloudflare/output` instead of `dist`, and deploys with `cf` instead of Wrangler.
 
 Create a `src/waku.server.tsx` file that uses the Cloudflare adapter:
 
@@ -41,11 +43,16 @@ import adapter from 'waku/adapters/cloudflare';
 export default adapter(fsRouter(import.meta.glob('./pages/**/*.{tsx,ts}')));
 ```
 
-Add `@cloudflare/vite-plugin` to your `waku.config.ts`:
+A custom `src/waku.server.tsx` doesn't load `src/middleware` on its own: pass `middlewareModules` in the adapter options, as in [Middleware](/guides/middleware).
+
+Add `@cloudflare/vite-plugin` and these environment settings to your `waku.config.ts`, keeping the plugins it already has. With the template's config, the result is:
 
 ```ts
 // ./waku.config.ts
 import { cloudflare } from '@cloudflare/vite-plugin';
+import babel from '@rolldown/plugin-babel';
+import tailwindcss from '@tailwindcss/vite';
+import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import { defineConfig } from 'waku/config';
 
 export default defineConfig({
@@ -73,6 +80,9 @@ export default defineConfig({
       },
     },
     plugins: [
+      tailwindcss(),
+      react(),
+      babel({ presets: [reactCompilerPreset()] }),
       cloudflare({
         viteEnvironment: { name: 'rsc', childEnvironments: ['ssr'] },
         inspectorPort: false,
@@ -131,14 +141,12 @@ Import from `cloudflare:workers` to access Cloudflare Workers bindings such as e
 
 For general Waku request context usage, see [Request Context](/guides/request-context).
 
-> Note: Durable Objects cannot currently be defined in a Waku app. You can create Durable Objects in another Cloudflare Worker and connect to it via [service bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/) from your Waku app.
+> Note: To define Durable Objects in your Waku app, see [Durable Objects](#durable-objects).
 
 ```ts
 import { env, waitUntil } from 'cloudflare:workers'; // eslint-disable-line import/no-unresolved
-import { unstable_getRequest as getRequest } from 'waku/router/server';
 
-const getData = async () => {
-  const req = getRequest();
+const getData = async (userId: string) => {
   waitUntil(
     new Promise<void>((resolve) => {
       console.log('Waiting for 5 seconds');
@@ -148,14 +156,7 @@ const getData = async () => {
       }, 5000);
     }),
   );
-  const url = new URL(req.url);
-  const userId = url.searchParams.get('userId');
-  if (!userId) {
-    return null;
-  }
-  const { results } = await env.DB.prepare('SELECT * FROM user WHERE id = ?')
-    .bind(userId)
-    .all();
+  const { results } = await env.DB.prepare('SELECT * FROM user WHERE id = ?').bind(userId).all();
   return results;
 };
 ```
@@ -190,6 +191,101 @@ export default adapter(fsRouter(import.meta.glob('./pages/**/*.{tsx,ts}')), {
 });
 ```
 
+## Durable Objects
+
+A Worker has to export its [Durable Object](https://developers.cloudflare.com/durable-objects/) classes from its entry module, but the entry that `waku build` writes only exports Waku's request handler. To define Durable Objects in your Waku app, start from the [setup above](#building-waku-for-cloudflare-workers) and add your own Worker entry that exports both. See the [Durable Objects example](https://github.com/wakujs/waku/tree/main/e2e/fixtures/cloudflare-durable-objects) for a complete app.
+
+```ts
+// ./src/worker.ts
+export { Counter } from './counter';
+export { default } from './waku.server';
+```
+
+```ts
+// ./src/counter.ts
+import { DurableObject } from 'cloudflare:workers'; // eslint-disable-line import/no-unresolved
+
+export class Counter extends DurableObject {
+  async increment() {
+    const count = ((await this.ctx.storage.get<number>('count')) ?? 0) + 1;
+    await this.ctx.storage.put('count', count);
+    return count;
+  }
+}
+```
+
+In your `wrangler.jsonc`, set `main` to the new entry, then add the binding and its migration:
+
+```jsonc
+// ./wrangler.jsonc
+{
+  // ...the other settings shown above
+  "main": "./src/worker.ts",
+  "durable_objects": {
+    "bindings": [{ "name": "COUNTER", "class_name": "Counter" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Counter"] }],
+}
+```
+
+In your `waku.config.ts`, build the entry as a second `rsc` input. The Cloudflare plugin writes a `wrangler.json` that points to Waku's own entry, so also add a small plugin that points it to yours:
+
+```ts
+// ./waku.config.ts
+export default defineConfig({
+  vite: {
+    environments: {
+      rsc: {
+        optimizeDeps: {
+          include: ['hono/tiny'],
+        },
+        build: {
+          rolldownOptions: {
+            platform: 'neutral',
+            input: { worker: './src/worker.ts' },
+          },
+        },
+      },
+      // ...the `ssr` settings shown above
+    },
+    plugins: [
+      // ...the plugins shown above, including `cloudflare()`
+      {
+        name: 'worker-main',
+        generateBundle: {
+          order: 'post',
+          handler(_options, bundle) {
+            const asset = bundle['wrangler.json'];
+            if (asset?.type === 'asset') {
+              asset.source = JSON.stringify({
+                ...JSON.parse(String(asset.source)),
+                main: 'worker.js',
+              });
+            }
+          },
+        },
+      },
+    ],
+  },
+});
+```
+
+Then call the Durable Object from a server component. Render the page dynamically, so that it runs on each request and not at build time:
+
+```tsx
+// ./src/pages/index.tsx
+import { env } from 'cloudflare:workers'; // eslint-disable-line import/no-unresolved
+
+export default async function HomePage() {
+  const counter = env.COUNTER.get(env.COUNTER.idFromName('home'));
+  return <p>Count: {await counter.increment()}</p>;
+}
+
+export const getConfig = async () => ({ render: 'dynamic' }) as const;
+```
+
+The same entry is used by `waku dev` and `waku build`, and `npx wrangler dev` and `npx wrangler deploy` work as usual.
+
 ## Static vs. Dynamic Routing and Fetching Assets
 
 When Waku builds for Cloudflare, it outputs the worker function assets into the dist/server folder and outputs static assets into the dist/public folder.
@@ -212,13 +308,11 @@ You can also access static assets from your server-side worker code in a server 
 import { env } from 'cloudflare:workers'; // eslint-disable-line import/no-unresolved
 
 const get404Html = async () => {
-  return env.ASSETS
-    ? await (await env.ASSETS.fetch('https://example.com/404.html')).text()
-    : '';
+  return env.ASSETS ? await (await env.ASSETS.fetch('http://localhost/404.html')).text() : '';
 };
 ```
 
-Note that `ASSETS.fetch` requires a fully qualified URL, but the origin is ignored. You can use `https://example.com` or any valid origin. It is just an internal request.
+Note that `ASSETS.fetch` requires a fully qualified URL, but the origin is ignored in production; it is just an internal request. Use `http://localhost`: under `waku dev`, Vite's `server.allowedHosts` rejects other hosts such as `example.com`.
 
 It is also possible to always run the worker before serving static assets. See the documentation for [`run_worker_first`](https://developers.cloudflare.com/workers/static-assets/binding/#run_worker_first).
 
@@ -265,14 +359,6 @@ export default adapter(fsRouter(import.meta.glob('./pages/**/*.{tsx,ts}')), {
 });
 ```
 
-You must also make sure that all of your pages and layouts are defined as static by exporting a getConfig function that specifies `render: 'static'`. For example, in `./src/pages/index.tsx`:
-
-```ts
-export const getConfig = async () => {
-  return {
-    render: 'static',
-  } as const;
-};
-```
+All pages and layouts must be static. That is the default for files in `src/pages`, so only a file whose `getConfig` returns `render: 'dynamic'` needs a change.
 
 Then run `npm run build` to build the static assets into the `dist/public` folder, and deploy with `npx wrangler deploy`.

@@ -1,45 +1,47 @@
 import { readFile } from 'node:fs/promises';
-import { Slice } from 'waku';
+import { Link, Slice } from 'waku';
 import adapter from 'waku/adapters/default';
+import { unstable_cancelRender as cancelRender } from 'waku/minimal/server';
 import type { PathsForPages } from 'waku/router';
-import { createPages, unstable_redirect as redirect } from 'waku/router/server';
-import { DeeplyNestedLayout } from './components/DeeplyNestedLayout.js';
-import DynamicLayout from './components/DynamicLayout.js';
-import ErrorPage from './components/ErrorPage.js';
-import FooPage from './components/FooPage.js';
-import HomeLayout from './components/HomeLayout.js';
-import HomePage from './components/HomePage.js';
+import { createPages, requestNotFound, requestRedirect } from 'waku/router/server';
+import { DeeplyNestedLayout } from './components/deeply-nested-layout.js';
+import DynamicLayout from './components/dynamic-layout.js';
+import ErrorPage from './components/error-page.js';
+import FooPage from './components/foo-page.js';
+import HomeLayout from './components/home-layout.js';
+import HomePage from './components/home-page.js';
 import {
   LongSuspenseLayout,
   SlowComponent,
   StaticLongSuspenseLayout,
-} from './components/LongSuspenseLayout.js';
-import NestedBazPage from './components/NestedBazPage.js';
-import NestedLayout from './components/NestedLayout.js';
-import NoSsr from './components/NoSsr.js';
-import RedirectToSearchPage from './components/RedirectToSearchPage.js';
-import { RerenderActionPage } from './components/RerenderActionPage.js';
-import SearchPage from './components/SearchPage.js';
+} from './components/long-suspense-layout.js';
+import NestedBazPage from './components/nested-baz-page.js';
+import NestedLayout from './components/nested-layout.js';
+import NoSsrDynamic from './components/no-ssr-dynamic.js';
+import NoSsr from './components/no-ssr.js';
+import { OptimisticActionPage } from './components/optimistic-action-page.js';
+import RedirectToSearchPage from './components/redirect-to-search-page.js';
+import { RerenderActionPage } from './components/rerender-action-page.js';
+import { createRerenderOrderLayout, createRerenderOrderPage } from './components/rerender-order.js';
+import SearchPage from './components/search-page.js';
 import { Slice001 } from './components/slice001.js';
 import { Slice002 } from './components/slice002.js';
 import { Slice003 } from './components/slice003.js';
+import { itemRoute } from './lib/routes.js';
 import { demoSearchCodec } from './lib/search.js';
 
 const renderLayoutProps = (title: string, testIdPrefix: string, props: any) => (
   <div>
     <h2>{title}</h2>
     <p data-testid={`${testIdPrefix}-keys`}>
-      {Object.keys(props)
-        .filter((key) => key !== 'children')
-        .sort()
-        .join(',') || 'none'}
+      {Object.keys(props.params).sort().join(',') || 'none'}
     </p>
-    <p data-testid={`${testIdPrefix}-bbb`}>{props.bbb ?? 'missing'}</p>
-    <p data-testid={`${testIdPrefix}-ddd`}>{props.ddd ?? 'missing'}</p>
-    <p data-testid={`${testIdPrefix}-fff`}>{props.fff ?? 'missing'}</p>
-    <p data-testid={`${testIdPrefix}-lang`}>{props.lang ?? 'missing'}</p>
-    <p data-testid={`${testIdPrefix}-section`}>{props.section ?? 'missing'}</p>
-    <p data-testid={`${testIdPrefix}-slug`}>{props.slug ?? 'missing'}</p>
+    <p data-testid={`${testIdPrefix}-bbb`}>{props.params.bbb ?? 'missing'}</p>
+    <p data-testid={`${testIdPrefix}-ddd`}>{props.params.ddd ?? 'missing'}</p>
+    <p data-testid={`${testIdPrefix}-fff`}>{props.params.fff ?? 'missing'}</p>
+    <p data-testid={`${testIdPrefix}-lang`}>{props.params.lang ?? 'missing'}</p>
+    <p data-testid={`${testIdPrefix}-section`}>{props.params.section ?? 'missing'}</p>
+    <p data-testid={`${testIdPrefix}-slug`}>{props.params.slug ?? 'missing'}</p>
     {props.children}
   </div>
 );
@@ -77,8 +79,6 @@ const pages: ReturnType<typeof createPages> = createPages(
       component: RedirectToSearchPage,
     }),
 
-    // a dynamic route that also has a search codec, to exercise the codec
-    // resolver for a slug route end to end (see /redirect-to-item)
     createPage({
       render: 'dynamic',
       path: '/items/[id]',
@@ -89,12 +89,15 @@ const pages: ReturnType<typeof createPages> = createPages(
     createPage({
       render: 'dynamic',
       path: '/redirect-to-item',
-      component: () =>
-        redirect({
-          to: '/items/[id]',
-          params: { id: '7' },
-          search: { q: 'hi', page: 2 },
-        }),
+      component: () => {
+        requestRedirect(
+          itemRoute({
+            params: { id: '7' },
+            search: { q: 'hi', page: 2 },
+          }),
+        );
+        return cancelRender();
+      },
     }),
 
     createPage({
@@ -113,7 +116,7 @@ const pages: ReturnType<typeof createPages> = createPages(
       render: 'static',
       path: '/nested/[id]',
       staticPaths: ['foo', 'bar'],
-      component: ({ id }) => (
+      component: ({ params: { id } }) => (
         <>
           <h2>Nested</h2>
           <h3>Static: {id}</h3>
@@ -124,7 +127,7 @@ const pages: ReturnType<typeof createPages> = createPages(
     createPage({
       render: 'dynamic',
       path: '/wild/[...id]',
-      component: ({ id }) => (
+      component: ({ params: { id } }) => (
         <>
           <h2>Wildcard</h2>
           <h3>Slug: {id.join('/')}</h3>
@@ -141,7 +144,7 @@ const pages: ReturnType<typeof createPages> = createPages(
     createPage({
       render: 'dynamic',
       path: '/nested/[id]',
-      component: ({ id }) => (
+      component: ({ params: { id } }) => (
         <>
           <h2>Nested</h2>
           <h3>Dynamic: {id}</h3>
@@ -230,7 +233,7 @@ const pages: ReturnType<typeof createPages> = createPages(
     createPage({
       render: 'dynamic',
       path: '/any/[...all]',
-      component: ({ all }) => <h2>Catch-all: {all.join('/')}</h2>,
+      component: ({ params: { all } }) => <h2>Catch-all: {all.join('/')}</h2>,
     }),
 
     // Custom Not Found page
@@ -413,49 +416,66 @@ const pages: ReturnType<typeof createPages> = createPages(
       component: RerenderActionPage,
     }),
 
+    createPage({
+      render: 'dynamic',
+      path: '/optimistic-action',
+      component: OptimisticActionPage,
+    }),
+
+    // wakujs/waku#2288: the layout slot streams before the page slot
+    createLayout({
+      render: 'dynamic',
+      path: '/rerender-layout-first',
+      component: createRerenderOrderLayout(0),
+    }),
+    createPage({
+      render: 'dynamic',
+      path: '/rerender-layout-first',
+      component: createRerenderOrderPage('layout-first', 30),
+    }),
+    // control: the page slot streams before the layout slot
+    createLayout({
+      render: 'dynamic',
+      path: '/rerender-page-first',
+      component: createRerenderOrderLayout(400),
+    }),
+    createPage({
+      render: 'dynamic',
+      path: '/rerender-page-first',
+      component: createRerenderOrderPage('page-first', 30),
+    }),
+
     createLayout({
       render: 'dynamic',
       path: '/layout-props/dynamic/[lang]',
       component: ((props: any) =>
-        renderLayoutProps(
-          'Dynamic Parent Layout',
-          'dynamic-layout-props',
-          props,
-        )) as any,
+        renderLayoutProps('Dynamic Parent Layout', 'dynamic-layout-props', props)) as any,
     }),
 
     createPage({
       render: 'dynamic',
       path: '/layout-props/dynamic/[lang]/[slug]',
-      component: ({ slug }) => <h1>Dynamic Layout Props Page {slug}</h1>,
+      component: ({ params: { slug } }) => <h1>Dynamic Layout Props Page {slug}</h1>,
     }),
 
     createLayout({
       render: 'dynamic',
       path: '/layout-props/dynamic-complex/aaa/[bbb]/ccc/[ddd]',
       component: ((props: any) =>
-        renderLayoutProps(
-          'Dynamic Complex Layout',
-          'dynamic-complex-layout-props',
-          props,
-        )) as any,
+        renderLayoutProps('Dynamic Complex Layout', 'dynamic-complex-layout-props', props)) as any,
     }),
 
     createPage({
       render: 'dynamic',
       path: '/layout-props/dynamic-complex/aaa/[bbb]/ccc/[ddd]/eee/[fff]',
-      component: ({ fff }) => <h1>Dynamic Complex Layout Props Page {fff}</h1>,
+      component: ({ params: { fff } }) => <h1>Dynamic Complex Layout Props Page {fff}</h1>,
     }),
 
     createLayout({
       render: 'static',
       path: '/layout-props/static/[lang]',
       component: ((props: any) =>
-        renderLayoutProps(
-          'Static Parent Layout',
-          'static-layout-props',
-          props,
-        )) as any,
+        renderLayoutProps('Static Parent Layout', 'static-layout-props', props)) as any,
     }),
 
     createPage({
@@ -465,18 +485,14 @@ const pages: ReturnType<typeof createPages> = createPages(
         ['en', 'post-1'],
         ['fr', 'post-2'],
       ] as const,
-      component: ({ slug }) => <h1>Static Layout Props Page {slug}</h1>,
+      component: ({ params: { slug } }) => <h1>Static Layout Props Page {slug}</h1>,
     }),
 
     createLayout({
       render: 'static',
       path: '/(group)/layout-props/static-grouped/[lang]/[section]',
       component: ((props: any) =>
-        renderLayoutProps(
-          'Static Grouped Layout',
-          'static-grouped-layout-props',
-          props,
-        )) as any,
+        renderLayoutProps('Static Grouped Layout', 'static-grouped-layout-props', props)) as any,
     }),
 
     createPage({
@@ -486,7 +502,7 @@ const pages: ReturnType<typeof createPages> = createPages(
         ['en', 'docs', 'post-1'],
         ['fr', 'blog', 'post-2'],
       ] as const,
-      component: ({ slug }) => <h1>Static Grouped Layout Props Page {slug}</h1>,
+      component: ({ params: { slug } }) => <h1>Static Grouped Layout Props Page {slug}</h1>,
     }),
 
     createLayout({
@@ -519,7 +535,38 @@ const pages: ReturnType<typeof createPages> = createPages(
       render: 'static',
       path: '/no-ssr',
       component: NoSsr,
-      unstable_disableSSR: true,
+      unstable_noSsr: true,
+    }),
+
+    createPage({
+      render: 'dynamic',
+      path: '/no-ssr-dynamic',
+      component: NoSsrDynamic,
+      unstable_noSsr: true,
+    }),
+
+    createPage({
+      render: 'dynamic',
+      path: '/no-ssr-server-only',
+      component: () => <h2>No SSR Server Only</h2>,
+      unstable_noSsr: true,
+    }),
+
+    createPage({
+      render: 'dynamic',
+      path: '/no-ssr-not-found',
+      component: () => {
+        requestNotFound();
+        return cancelRender();
+      },
+      unstable_noSsr: true,
+    }),
+
+    createPage({
+      render: 'dynamic',
+      path: '/no-ssr-slug/[id]',
+      component: ({ params: { id } }) => <h2>No SSR Slug {id}</h2>,
+      unstable_noSsr: true,
     }),
 
     createPage({
@@ -531,11 +578,7 @@ const pages: ReturnType<typeof createPages> = createPages(
           <h2>Slices</h2>
           <Slice id="slice001" />
           <Slice id="slice002" />
-          <Slice
-            id="slice003"
-            lazy
-            fallback={<p data-testid="slice003-loading">Loading...</p>}
-          />
+          <Slice id="slice003" lazy fallback={<p data-testid="slice003-loading">Loading...</p>} />
         </>
       ),
     }),
@@ -546,11 +589,7 @@ const pages: ReturnType<typeof createPages> = createPages(
       component: () => (
         <>
           <h2>Slices</h2>
-          <Slice
-            id="slice001"
-            lazy
-            fallback={<p data-testid="slice001-loading">Loading...</p>}
-          />
+          <Slice id="slice001" lazy fallback={<p data-testid="slice001-loading">Loading...</p>} />
         </>
       ),
     }),
@@ -564,11 +603,12 @@ const pages: ReturnType<typeof createPages> = createPages(
     createPage({
       render: 'static',
       path: '/docs/[version]/read',
-      staticPaths: ['v1.0.0', 'v2.1.5', 'Mr.-Mime'],
-      component: ({ version }) => (
+      staticPaths: ['v1.0.0', 'v2.1.5', 'Mr.-Mime', 'caf\u00e9 au lait'],
+      component: ({ params: { version } }) => (
         <>
           <h2>Docs</h2>
           <h3>Version: {version}</h3>
+          <Link to={'/docs/caf\u00e9 au lait/read'}>{'Caf\u00e9 au lait'}</Link>
         </>
       ),
     }),
@@ -590,9 +630,6 @@ const pages: ReturnType<typeof createPages> = createPages(
 declare module 'waku/router' {
   interface RouteConfig {
     paths: PathsForPages<typeof pages>;
-  }
-  interface CreatePagesConfig {
-    pages: typeof pages;
   }
 }
 

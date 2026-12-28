@@ -1,0 +1,31 @@
+import { unstable_combineElements as combineElements } from 'waku/minimal/client';
+import type { RouteProps } from '../isomorphic-utils/route-path.js';
+import {
+  getRouteFromElements,
+  getRouteSlotId,
+  isMetaKey,
+} from '../isomorphic-utils/router-protocol.js';
+import type { Loaded } from './load.js';
+import { isSameRscRoute } from './route-url.js';
+
+type Elements = Readonly<Record<string | symbol, unknown>>;
+
+export function buildMergePatch(
+  outcome: Pick<Loaded, 'route' | 'elements'>,
+  current: Elements,
+  base: Elements,
+  opts: { settled: RouteProps },
+): Elements {
+  const { elements } = outcome;
+  const responseRoute = getRouteFromElements(elements) ?? outcome.route;
+  const routeSlotId = getRouteSlotId(responseRoute.path);
+  const rscRouteChanged = !isSameRscRoute(responseRoute, opts.settled);
+  // A server function call can merge newer values while this request waits.
+  return combineElements({}, elements, {
+    filter: (key) =>
+      typeof key === 'string' &&
+      (isMetaKey(key) ||
+        (rscRouteChanged && key === routeSlotId) ||
+        (Object.hasOwn(current, key) === Object.hasOwn(base, key) && current[key] === base[key])),
+  });
+}

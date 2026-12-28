@@ -1,14 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
-import { getErrorInfo } from '../src/lib/utils/custom-errors.js';
+import { createConfiguredRouter } from '../src/router/create-pages-utils/router.js';
 import {
-  unstable_defineRouter,
-  unstable_redirect,
-  unstable_rerenderRoute,
-} from '../src/router/define-router.js';
+  getRouteIntent,
+  runWithRouterStore,
+} from '../src/router/define-router-utils/request-store.js';
+import { requestRedirect, requestRefresh } from '../src/router/define-router.js';
+import { createRouteHref } from '../src/router/href-factory.js';
 import {
+  INTENT_ID,
   ROUTE_ID,
   encodeRoutePath,
-} from '../src/router/isomorphic-utils/route-path.js';
+} from '../src/router/isomorphic-utils/router-protocol.js';
+
+const intentPromise = expect.objectContaining({
+  then: expect.any(Function),
+});
 
 vi.mock('../src/server.js', () => ({
   deserializeRsc: vi.fn().mockResolvedValue(null),
@@ -26,11 +32,11 @@ const makeStream = () =>
 describe('define-router action requests', () => {
   it('does not let catch-all api routes intercept component requests', async () => {
     const apiHandler = vi.fn().mockResolvedValue(new Response('api'));
-    const { handleRequest } = unstable_defineRouter({
+    const { handleRequest } = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'api' as const,
-          path: [
+          pathSpec: [
             { type: 'group' as const, name: 'bucket' },
             { type: 'wildcard' as const, name: 'path' },
           ],
@@ -39,7 +45,7 @@ describe('define-router action requests', () => {
         },
         {
           type: 'route' as const,
-          path: [{ type: 'literal' as const, name: 'about' }],
+          pathSpec: [{ type: 'literal' as const, name: 'about' }],
           isStatic: false,
           rootElement: { isStatic: false, renderer: () => 'root' },
           routeElement: { isStatic: false, renderer: () => 'route' },
@@ -52,7 +58,7 @@ describe('define-router action requests', () => {
 
     await handleRequest(
       {
-        type: 'component',
+        type: 'rsc',
         pathname: '/RSC/R/about',
         rscPath: encodeRoutePath('/about'),
         rscParams: undefined,
@@ -60,8 +66,8 @@ describe('define-router action requests', () => {
       },
       {
         renderRsc,
-        parseRsc: vi.fn(),
         renderHtml: vi.fn(),
+        renderHtmlFallback: vi.fn(),
         loadBuildMetadata: vi.fn(),
       },
     );
@@ -76,11 +82,11 @@ describe('define-router action requests', () => {
   it('does not let catch-all api routes intercept function requests', async () => {
     const apiHandler = vi.fn().mockResolvedValue(new Response('api'));
     const actionFn = vi.fn().mockResolvedValue('action-result');
-    const { handleRequest } = unstable_defineRouter({
+    const { handleRequest } = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'api' as const,
-          path: [
+          pathSpec: [
             { type: 'group' as const, name: 'bucket' },
             { type: 'wildcard' as const, name: 'path' },
           ],
@@ -94,7 +100,7 @@ describe('define-router action requests', () => {
 
     await handleRequest(
       {
-        type: 'function',
+        type: 'call',
         pathname: '/RSC/F/actions/submit.txt',
         fn: actionFn,
         args: ['arg'],
@@ -104,8 +110,8 @@ describe('define-router action requests', () => {
       },
       {
         renderRsc,
-        parseRsc: vi.fn(),
         renderHtml: vi.fn(),
+        renderHtmlFallback: vi.fn(),
         loadBuildMetadata: vi.fn(),
       },
     );
@@ -113,17 +119,17 @@ describe('define-router action requests', () => {
     expect(apiHandler).not.toHaveBeenCalled();
     expect(actionFn).toHaveBeenCalledWith('arg');
     expect(renderRsc).toHaveBeenCalledWith(
-      {},
+      { [INTENT_ID]: intentPromise },
       { value: 'action-result', etags: {} },
     );
   });
 
   it('sets router initial route for 404 HTML', async () => {
-    const { handleRequest } = unstable_defineRouter({
+    const { handleRequest } = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'route' as const,
-          path: [{ type: 'literal' as const, name: '404' }],
+          pathSpec: [{ type: 'literal' as const, name: '404' }],
           isStatic: false,
           rootElement: { isStatic: false, renderer: () => 'root' },
           routeElement: { isStatic: false, renderer: () => 'route' },
@@ -137,22 +143,21 @@ describe('define-router action requests', () => {
 
     await handleRequest(
       {
-        type: 'custom',
+        type: 'http',
         pathname: '/missing',
         req: new Request('http://localhost/missing'),
       },
       {
         renderRsc,
-        parseRsc: vi.fn(),
         renderHtml,
+        renderHtmlFallback: vi.fn(),
         loadBuildMetadata: vi.fn(),
       },
     );
 
-    expect(renderRsc).toHaveBeenCalledWith(
-      expect.objectContaining({ [ROUTE_ID]: ['/404', ''] }),
-      { etags: {} },
-    );
+    expect(renderRsc).toHaveBeenCalledWith(expect.objectContaining({ [ROUTE_ID]: ['/404', ''] }), {
+      etags: {},
+    });
     expect(renderHtml).toHaveBeenCalledWith(
       expect.any(ReadableStream),
       expect.anything(),
@@ -160,60 +165,49 @@ describe('define-router action requests', () => {
     );
   });
 
-  it('allows no-JS form actions to rerender a route', async () => {
+  it('lets a no-JS form action rerender its own route with no arguments', async () => {
     let message = 'before';
     const renderPage = vi.fn(() => `page:${message}`);
-    const { handleRequest } = unstable_defineRouter({
+    const { handleRequest } = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'route' as const,
-          path: [],
+          pathSpec: [{ type: 'literal' as const, name: 'form' }],
           isStatic: false,
           rootElement: { isStatic: false, renderer: () => 'root' },
           routeElement: { isStatic: false, renderer: () => 'route' },
           elements: {
-            'page:/': { isStatic: false, renderer: renderPage },
+            'page:/form': { isStatic: false, renderer: renderPage },
           },
         },
       ],
     });
 
     const renderRsc = vi.fn().mockResolvedValue(makeStream());
-    const renderHtml = vi.fn().mockResolvedValue(new Response('ok'));
 
-    const res = await handleRequest(
+    await handleRequest(
       {
-        type: 'action',
-        fn: async () => {
+        type: 'http',
+        tryAction: async () => {
           message = 'after';
-          unstable_rerenderRoute('/');
-          return 'form-state';
+          requestRefresh();
+          return { action: true as const, formState: 'form-state' };
         },
-        pathname: '/',
-        req: new Request('http://localhost/', { method: 'POST' }),
+        pathname: '/form',
+        req: new Request('http://localhost/form', { method: 'POST' }),
       },
       {
         renderRsc,
-        parseRsc: vi.fn(),
-        renderHtml,
+        renderHtml: vi.fn().mockResolvedValue(new Response('ok')),
+        renderHtmlFallback: vi.fn(),
         loadBuildMetadata: vi.fn(),
       },
     );
 
-    expect(res).toBeInstanceOf(Response);
     expect(renderPage).toHaveBeenCalledTimes(2);
     expect(renderRsc).toHaveBeenCalledWith(
-      expect.objectContaining({
-        'page:/': 'page:after',
-      }),
+      expect.objectContaining({ 'page:/form': 'page:after' }),
       { etags: {} },
-    );
-    expect(renderHtml).toHaveBeenCalledWith(
-      expect.any(ReadableStream),
-      expect.anything(),
-      expect.objectContaining({
-        formState: 'form-state',
-      }),
     );
   });
 
@@ -221,11 +215,11 @@ describe('define-router action requests', () => {
     let message = 'before';
     const apiHandler = vi.fn().mockResolvedValue(new Response('api'));
     const renderPage = vi.fn(() => `page:${message}`);
-    const { handleRequest } = unstable_defineRouter({
+    const { handleRequest } = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'route' as const,
-          path: [],
+          pathSpec: [],
           isStatic: false,
           rootElement: { isStatic: false, renderer: () => 'root' },
           routeElement: { isStatic: false, renderer: () => 'route' },
@@ -235,7 +229,7 @@ describe('define-router action requests', () => {
         },
         {
           type: 'api' as const,
-          path: [{ type: 'wildcard' as const, name: 'path' }],
+          pathSpec: [{ type: 'wildcard' as const, name: 'path' }],
           isStatic: false,
           handler: apiHandler,
         },
@@ -247,19 +241,19 @@ describe('define-router action requests', () => {
 
     const res = await handleRequest(
       {
-        type: 'action',
-        fn: async () => {
+        type: 'http',
+        tryAction: async () => {
           message = 'after';
-          unstable_rerenderRoute('/');
-          return 'form-state';
+          requestRefresh();
+          return { action: true as const, formState: 'form-state' };
         },
         pathname: '/',
         req: new Request('http://localhost/', { method: 'POST' }),
       },
       {
         renderRsc,
-        parseRsc: vi.fn(),
         renderHtml,
+        renderHtmlFallback: vi.fn(),
         loadBuildMetadata: vi.fn(),
       },
     );
@@ -285,11 +279,11 @@ describe('define-router action requests', () => {
   it('lets api routes handle action requests when no route matches', async () => {
     const apiHandler = vi.fn().mockResolvedValue(new Response('api'));
     const actionFn = vi.fn();
-    const { handleRequest } = unstable_defineRouter({
+    const { handleRequest } = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'api' as const,
-          path: [
+          pathSpec: [
             { type: 'literal' as const, name: 'api' },
             { type: 'literal' as const, name: 'form-data' },
           ],
@@ -301,8 +295,8 @@ describe('define-router action requests', () => {
 
     const res = await handleRequest(
       {
-        type: 'action',
-        fn: actionFn,
+        type: 'http',
+        tryAction: actionFn,
         pathname: '/api/form-data',
         req: new Request('http://localhost/api/form-data', {
           method: 'POST',
@@ -310,8 +304,8 @@ describe('define-router action requests', () => {
       },
       {
         renderRsc: vi.fn(),
-        parseRsc: vi.fn(),
         renderHtml: vi.fn(),
+        renderHtmlFallback: vi.fn(),
         loadBuildMetadata: vi.fn(),
       },
     );
@@ -323,14 +317,12 @@ describe('define-router action requests', () => {
   });
 });
 
-describe('unstable_redirect', () => {
-  const getRedirectInfo = (location: string) => {
-    try {
-      unstable_redirect(location, 303);
-    } catch (e) {
-      return getErrorInfo(e);
-    }
-  };
+describe('requestRedirect', () => {
+  const getRedirectInfo = (location: Parameters<typeof requestRedirect>[0]) =>
+    runWithRouterStore({ req: new Request('http://localhost/') }, () => {
+      requestRedirect(location, 303);
+      return getRouteIntent().value;
+    });
 
   it('accepts pathname redirects', () => {
     expect(getRedirectInfo('/login?next=%2Fdashboard')).toEqual({
@@ -339,38 +331,58 @@ describe('unstable_redirect', () => {
     });
   });
 
+  it('accepts an absolute http or https redirect', () => {
+    expect(getRedirectInfo('https://example.com/next')).toEqual({
+      status: 303,
+      location: 'https://example.com/next',
+    });
+  });
+
+  it('accepts a backslash the url parser keeps in a query', () => {
+    expect(getRedirectInfo(new URL('https://example.com/s?q=a\\b'))).toEqual({
+      status: 303,
+      location: 'https://example.com/s?q=a\\b',
+    });
+  });
+
+  it('does not carry credentials into route intent', () => {
+    expect(getRedirectInfo(new URL('https://user:pw@other.example/x'))).toEqual({
+      status: 303,
+      location: 'https://other.example/x',
+    });
+  });
+
+  it('accepts a URL target', () => {
+    expect(getRedirectInfo(new URL('https://example.com/next?a=1'))).toEqual({
+      status: 303,
+      location: 'https://example.com/next?a=1',
+    });
+  });
+
   it.each([
-    'https://example.com/',
     '//example.com/',
+    '//localhost/',
     '/\\example.com/',
+    '/..//example.com/',
+    '/.//example.com/',
+    '/a/..//example.com/',
+    '/%2e%2e//example.com/',
     'login',
     '/bad\npath',
     '/bad\x7fpath',
+    'https://',
+    'https://[',
   ])('rejects invalid redirect location %s', (location) => {
-    expect(() => unstable_redirect(location)).toThrow(
-      'Invalid redirect location',
-    );
+    runWithRouterStore({ req: new Request('http://localhost/') }, () => {
+      expect(() => requestRedirect(location)).toThrow('Invalid redirect location');
+    });
   });
 
-  // The structured form serializes server-side via buildRouteHref; `to` is cast
-  // because this test file declares no routes (RouteSearch<string> is `never`).
-  const getStructuredRedirectInfo = (to: unknown) => {
-    try {
-      unstable_redirect(to as never, 303);
-    } catch (e) {
-      return getErrorInfo(e);
-    }
-  };
-
-  it('serializes a structured target with params', () => {
-    expect(
-      getStructuredRedirectInfo({
-        to: '/posts/[slug]',
-        params: { slug: 'hello world' },
-      }),
-    ).toEqual({ status: 303, location: '/posts/hello%20world' });
+  it('redirects to an eagerly built href with encoded params', () => {
+    const post = createRouteHref({ path: '/posts/[id]' });
+    expect(getRedirectInfo(post({ params: { id: 'hello world' } }))).toEqual({
+      status: 303,
+      location: '/posts/hello%20world',
+    });
   });
-
-  // Search serialization needs the per-request router store (codec resolver),
-  // so it is covered end to end by the create-pages e2e (/redirect-to-search).
 });

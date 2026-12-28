@@ -3,10 +3,12 @@ import fs from 'node:fs/promises';
 import * as cookie from 'cookie';
 import { contextStorage } from 'hono/context-storage';
 import adapter from 'waku/adapters/default';
-import { Children, Slot } from 'waku/minimal/client';
-import { DynamicIsland } from './components/DynamicIsland';
-// eslint-disable-next-line import/no-unresolved
-import { App } from '@/components/App';
+import { Children_UNSTABLE as Children, Slot_UNSTABLE as Slot } from 'waku/minimal/client';
+import { unstable_cancelRender as cancelRender } from 'waku/minimal/server';
+import { App } from '@/components/app';
+import { CancelRender } from './components/cancel-render';
+import { DynamicIsland } from './components/dynamic-island';
+import { handleWeakPromise } from './weak-promise';
 
 const cookieStorage = new AsyncLocalStorage<{
   count: number;
@@ -46,8 +48,36 @@ const appForMode = (
 
 export default adapter(
   {
-    handleRequest: async (input, { renderRsc, renderHtml }) => {
-      if (input.type === 'component') {
+    handleRequest: async (input, utils) => {
+      const weak = await handleWeakPromise(input, utils);
+      if (weak !== undefined) {
+        return weak;
+      }
+      const { renderRsc, renderHtml } = utils;
+      if (
+        (input.type === 'http' && input.pathname === '/cancel-request') ||
+        (input.type === 'rsc' && input.rscPath === 'cancel-request')
+      ) {
+        cancelRender();
+      }
+      if (input.type === 'http' && input.pathname === '/cancel-render') {
+        const Cancelled = () => cancelRender();
+        return renderHtml(
+          await renderRsc({
+            cancelled: <Cancelled />,
+            sibling: <p>Sibling survived</p>,
+          }),
+          <CancelRender />,
+        );
+      }
+      if (input.type === 'rsc') {
+        if (input.rscPath === 'cancel-render-update') {
+          const Cancelled = () => cancelRender();
+          return renderRsc({
+            cancelled: <Cancelled />,
+            sibling: <p>Sibling updated</p>,
+          });
+        }
         if (input.rscPath === 'island') {
           return renderRsc({
             'slice:dynamic': (
@@ -62,39 +92,29 @@ export default adapter(
           App: appForMode(mode, input.rscPath || 'Waku', input.rscParams),
         });
       }
-      if (input.type === 'custom' && input.pathname === '/api/hello') {
+      if (input.type === 'http' && input.pathname === '/api/hello') {
         return new Response('world');
       }
-      if (input.type === 'custom') {
+      if (input.type === 'http') {
         const mode = modeFromPathname(input.pathname);
-        const cookies = cookie.parseCookie(
-          input.req.headers.get('cookie') || '',
-        );
+        const cookies = cookie.parseCookie(input.req.headers.get('cookie') || '');
         const count = (Number(cookies.count) || 0) + 1;
-        const items = JSON.parse(
-          await fs.readFile('./private/items.json', 'utf8'),
-        ) as unknown[];
-        return cookieStorage.run(
-          { count, itemCount: items.length },
-          async () => {
-            const html = await renderHtml(
-              await renderRsc({ App: appForMode(mode) }),
-              <Slot id="App">
-                {mode === 'children' ? (
-                  <span data-testid="client-child">client child</span>
-                ) : null}
-              </Slot>,
-              { rscPath: mode === 'basic' ? '' : mode },
+        const items = JSON.parse(await fs.readFile('./private/items.json', 'utf8')) as unknown[];
+        return cookieStorage.run({ count, itemCount: items.length }, async () => {
+          const html = await renderHtml(
+            await renderRsc({ App: appForMode(mode) }),
+            <Slot id="App">
+              {mode === 'children' ? <span data-testid="client-child">client child</span> : null}
+            </Slot>,
+          );
+          if (mode === 'cookie') {
+            html.headers.append(
+              'set-cookie',
+              cookie.stringifySetCookie({ name: 'count', value: `${count}` }),
             );
-            if (mode === 'cookie') {
-              html.headers.append(
-                'set-cookie',
-                cookie.stringifySetCookie({ name: 'count', value: `${count}` }),
-              );
-            }
-            return html;
-          },
-        );
+          }
+          return html;
+        });
       }
     },
     handleBuild: async ({ generateDefaultHtml }) => {

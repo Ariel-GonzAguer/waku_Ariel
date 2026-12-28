@@ -2,30 +2,36 @@
 
 // Proves the per-slot cache-validator carry/replay lives in the minimal layer
 // (router-agnostic), driving the real minimal Root.
-import { act } from 'react';
+import { act, use, useEffect } from 'react';
 import type { ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ETAGS_HEADER,
-  ETAG_ID_PREFIX,
+  ETAGS_ID,
   IMMUTABLE_ETAG,
   isValidEtag,
-} from '../src/lib/utils/etags.js';
+} from '../src/lib/utils-isomorphic/etags.js';
+import { callServerRsc } from '../src/minimal/client-runtime.js';
+import { adoptElements, collectEtags } from '../src/minimal/client-utils/element-etags.js';
+import { clearInitialRscEntries } from '../src/minimal/client-utils/initial-rsc-store.js';
 import {
-  CACHED_ETAGS,
-  ENTRY,
-  FETCH_ENHANCERS,
-  SET_ELEMENTS,
-  fetchRscStore,
-} from '../src/minimal/client-utils/fetch-store.js';
+  clearRootCachedEtags,
+  getDefaultRootStore,
+} from '../src/minimal/client-utils/root-store.js';
 import {
-  Root,
+  Root_UNSTABLE as Root,
+  unstable_combineElements as combineElements,
   unstable_isImmutableElement as isImmutableElement,
-  unstable_prefetchRsc as prefetchRsc,
-  useRefetch,
+  useElementsPromise_UNSTABLE,
+  useFetchRsc_UNSTABLE,
+  useMergeElements_UNSTABLE,
 } from '../src/minimal/client.js';
-import { unstable_buildElements as buildElements } from '../src/minimal/server.js';
+import {
+  unstable_buildElements as buildElements,
+  unstable_cancelRender as cancelRender,
+  unstable_isRenderCancellation as isRenderCancellation,
+} from '../src/minimal/server.js';
 
 const testHoisted = vi.hoisted(() => ({
   elements: {} as Record<string, unknown>,
@@ -55,6 +61,7 @@ const renderApp = async (element: ReactElement) => {
     root.render(element);
   });
   return {
+    container,
     unmount: () => {
       act(() => root.unmount());
       container.remove();
@@ -62,33 +69,58 @@ const renderApp = async (element: ReactElement) => {
   };
 };
 
+let fetchRsc: ReturnType<typeof useFetchRsc_UNSTABLE>;
+
+beforeAll(async () => {
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+  const Probe = () => {
+    const rootlessFetch = useFetchRsc_UNSTABLE();
+    useEffect(() => {
+      fetchRsc = rootlessFetch;
+    });
+    return null;
+  };
+  const root = createRoot(document.createElement('div'));
+  await act(async () => {
+    root.render(<Probe />);
+  });
+  act(() => root.unmount());
+});
+
 beforeEach(() => {
   (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
-  vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-    new Response(null, { status: 200 }),
-  );
-  delete fetchRscStore[ENTRY];
-  delete fetchRscStore[SET_ELEMENTS];
-  delete fetchRscStore[FETCH_ENHANCERS];
-  delete fetchRscStore[CACHED_ETAGS];
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 200 }));
+  clearInitialRscEntries();
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const sentEtags = () => {
+  const lastCall = vi.mocked(globalThis.fetch).mock.calls.at(-1);
+  const headers = new Headers((lastCall?.[1] as RequestInit | undefined)?.headers);
+  return JSON.parse(headers.get(ETAGS_HEADER) ?? 'null');
+};
+
 describe('minimal per-slot cache-validator (carry + replay)', () => {
   it('caches header-safe tags from a response and drops the clear/non-Latin1 ones', async () => {
     testHoisted.elements = {
       page: <div>page</div>,
-      [`${ETAG_ID_PREFIX}page`]: 'etag-foo',
-      [`${ETAG_ID_PREFIX}bar`]: 'etag-bar',
-      // numeric sentinel-style tag (opaque to minimal) is carried
-      [`${ETAG_ID_PREFIX}static`]: 1,
-      // empty string is the server's "clear" signal -> dropped
-      [`${ETAG_ID_PREFIX}cleared`]: '',
-      // non-Latin1 cannot ride in a header -> dropped
-      [`${ETAG_ID_PREFIX}nonLatin1`]: 'tag-☃',
+      bar: 'bar',
+      static: null,
+      cleared: <div>cleared</div>,
+      nonLatin1: <div>nonLatin1</div>,
+      [ETAGS_ID]: {
+        page: 'etag-foo',
+        bar: 'etag-bar',
+        // numeric sentinel-style tag (opaque to minimal) is carried
+        static: 1,
+        // empty string is the server's "clear" signal -> dropped
+        cleared: '',
+        // non-Latin1 cannot ride in a header -> dropped
+        nonLatin1: 'tag-☃',
+      },
     };
 
     const view = await renderApp(
@@ -98,7 +130,7 @@ describe('minimal per-slot cache-validator (carry + replay)', () => {
     );
     await flush();
 
-    const cached = fetchRscStore[CACHED_ETAGS] ?? {};
+    const cached = getDefaultRootStore()?.etags ?? {};
     expect(cached.page).toBe('etag-foo');
     expect(cached.bar).toBe('etag-bar');
     expect(cached.static).toBe(1);
@@ -108,151 +140,329 @@ describe('minimal per-slot cache-validator (carry + replay)', () => {
     view.unmount();
   });
 
-  it('sends the cached tags in the etags request header', () => {
-    fetchRscStore[CACHED_ETAGS] = { page: 'etag-foo' };
-
-    void prefetchRsc('R/bar');
-
-    // requestRsc built the request init with the cached tags as a header.
-    const fetchSpy = globalThis.fetch as ReturnType<typeof vi.fn>;
-    const init = fetchSpy.mock.calls[0]?.[1] as RequestInit;
-    const header = (init.headers as Record<string, string>)[ETAGS_HEADER];
-    expect(JSON.parse(header as string)).toEqual({ page: 'etag-foo' });
+  it('does not send stale etags from a child effect', async () => {
+    testHoisted.elements = { page: 'old', [ETAGS_ID]: { page: 'old' } };
+    let merge!: ReturnType<typeof useMergeElements_UNSTABLE>;
+    let call: Promise<unknown> | undefined;
+    const Probe = () => {
+      merge = useMergeElements_UNSTABLE();
+      const current = use(useElementsPromise_UNSTABLE());
+      useEffect(() => {
+        if (current.page === 'new') {
+          call = callServerRsc('actions#do', []);
+        }
+      }, [current]);
+      return null;
+    };
+    const view = await renderApp(
+      <Root>
+        <Probe />
+      </Root>,
+    );
+    try {
+      expect(getDefaultRootStore()?.etags.page).toBe('old');
+      testHoisted.elements = { _value: 'ok' };
+      await act(async () => {
+        await merge(
+          adoptElements({ page: 'new', [ETAGS_ID]: { page: 'new' } }),
+          (_, incoming) => incoming,
+        );
+      });
+      await expect(call).resolves.toBe('ok');
+      expect(sentEtags()?.page).not.toBe('old');
+    } finally {
+      view.unmount();
+    }
   });
 
-  it('isImmutableElement detects the immutable sentinel by tag', () => {
-    const elements = {
-      [`${ETAG_ID_PREFIX}static`]: IMMUTABLE_ETAG,
-      [`${ETAG_ID_PREFIX}dynamic`]: 'v1',
+  it('does not send stale etags when a replaced promise resolves late', async () => {
+    testHoisted.elements = { page: 'initial', [ETAGS_ID]: { page: 'initial' } };
+    let merge!: ReturnType<typeof useMergeElements_UNSTABLE>;
+    const Probe = () => {
+      merge = useMergeElements_UNSTABLE();
+      return null;
     };
+    const view = await renderApp(
+      <Root>
+        <Probe />
+      </Root>,
+    );
+    try {
+      const pending = Promise.withResolvers<Record<string, unknown>>();
+      await act(async () => {
+        void merge(pending.promise, (_, incoming) => incoming);
+      });
+      await act(async () => {
+        await merge(
+          adoptElements({ page: 'new', [ETAGS_ID]: { page: 'new' } }),
+          (_, incoming) => incoming,
+        );
+      });
+      expect(getDefaultRootStore()?.etags).toEqual({ page: 'new' });
+      await act(async () => {
+        pending.resolve(adoptElements({ page: 'old', [ETAGS_ID]: { page: 'old' } }));
+      });
+      testHoisted.elements = { _value: 'ok' };
+      await callServerRsc('actions#do', []);
+      const validators = sentEtags();
+      expect(validators).toEqual({ page: 'new' });
+      const result = await buildElements(validators, {
+        page: { getEtag: async () => 'old', render: () => 'old' },
+      });
+      expect(result.elements).toEqual({ page: 'old' });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it('does not send etags from a pending promise invalidated by HMR', async () => {
+    testHoisted.elements = { page: 'old', [ETAGS_ID]: { page: 'old' } };
+    let merge!: ReturnType<typeof useMergeElements_UNSTABLE>;
+    const Probe = () => {
+      merge = useMergeElements_UNSTABLE();
+      return null;
+    };
+    const view = await renderApp(
+      <Root>
+        <Probe />
+      </Root>,
+    );
+    try {
+      const pending = Promise.withResolvers<Record<string, unknown>>();
+      await act(async () => {
+        void merge(pending.promise, (_, incoming) => incoming);
+      });
+      clearRootCachedEtags();
+      await act(async () => {
+        pending.resolve(adoptElements({ page: 'old', [ETAGS_ID]: { page: 'old' } }));
+      });
+      testHoisted.elements = { _value: 'ok' };
+      await callServerRsc('actions#do', []);
+      expect(sentEtags()).toEqual({});
+      await act(async () => {
+        await merge(
+          adoptElements({ page: 'new', [ETAGS_ID]: { page: 'new' } }),
+          (_, incoming) => incoming,
+        );
+      });
+      await callServerRsc('actions#do', []);
+      expect(sentEtags()).toEqual({ page: 'new' });
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it('isImmutableElement answers for the record a slot arrived in and its merges', async () => {
+    testHoisted.elements = {
+      static: null,
+      dynamic: <div>dynamic</div>,
+      [ETAGS_ID]: { static: IMMUTABLE_ETAG, dynamic: 'v1' },
+    };
+    const elements = await fetchRsc('R/foo');
+
     expect(isImmutableElement(elements, 'static')).toBe(true);
     expect(isImmutableElement(elements, 'dynamic')).toBe(false);
     expect(isImmutableElement(elements, 'missing')).toBe(false);
+    expect(isImmutableElement(combineElements({}, elements), 'static')).toBe(true);
+    expect(isImmutableElement(combineElements(elements, { static: 'other' }), 'static')).toBe(
+      false,
+    );
   });
 
-  it('keeps a static slot etag eager through an instant-nav merge', async () => {
+  it('a merged record keeps the etags its values arrived with', async () => {
     testHoisted.elements = {
-      page: <div>a</div>,
-      [`${ETAG_ID_PREFIX}page`]: IMMUTABLE_ETAG,
+      page: <div>page</div>,
+      count: 0,
+      [ETAGS_ID]: { page: 'etag-page', count: 'etag-count' },
     };
-    let refetch!: ReturnType<typeof useRefetch>;
-    const Capture = () => {
-      refetch = useRefetch();
-      return null;
+    const first = await fetchRsc('R/foo');
+    testHoisted.elements = {
+      side: <div>side</div>,
+      [ETAGS_ID]: { side: 'etag-side' },
     };
-    const view = await renderApp(
-      <Root initialRscPath="R/foo">
-        <Capture />
-      </Root>,
-    );
-    await flush();
+    const second = await fetchRsc('R/foo');
+    testHoisted.elements = {};
 
-    // an instant nav: a fresh fetch, with the static slot marked eager
-    testHoisted.elements = {
-      page: <div>b</div>,
-      [`${ETAG_ID_PREFIX}page`]: IMMUTABLE_ETAG,
-    };
-    await act(async () => {
-      await refetch('R/bar', undefined, {
-        unstable_swr: { pin: (key) => key === 'page' },
-      });
+    await fetchRsc('R/bar', undefined, {
+      unstable_base: combineElements(first, second),
     });
-    await flush();
+    expect(sentEtags()).toEqual({
+      page: 'etag-page',
+      count: 'etag-count',
+      side: 'etag-side',
+    });
 
-    // the _etag: key follows its slot's swr-ness through the eager merge, so a
-    // pinned static slot's etag stays a concrete value and survives in the cache
-    expect(fetchRscStore[CACHED_ETAGS]?.page).toBe(IMMUTABLE_ETAG);
-
-    view.unmount();
+    await fetchRsc('R/bar', undefined, {
+      unstable_base: combineElements({}, first, {
+        filter: (key) => key === 'page',
+      }),
+    });
+    expect(sentEtags()).toEqual({ page: 'etag-page' });
   });
 
-  it("sends a base's etags with the request it accompanies", async () => {
-    // Statics served from an incomplete prefetch must ride the request as
-    // etags, so the server skips re-rendering and re-sending them.
+  it('a copy made without combineElements claims nothing', async () => {
     testHoisted.elements = {
-      page: <div>a</div>,
-      [`${ETAG_ID_PREFIX}page`]: 'etag-page',
+      page: <div>page</div>,
+      count: 0,
+      [ETAGS_ID]: { page: 'etag-page', count: 'etag-count' },
     };
-    let refetch!: ReturnType<typeof useRefetch>;
-    const Capture = () => {
-      refetch = useRefetch();
-      return null;
-    };
-    const view = await renderApp(
-      <Root initialRscPath="R/foo">
-        <Capture />
-      </Root>,
-    );
-    await flush();
+    const elements = await fetchRsc('R/foo');
+    testHoisted.elements = {};
 
+    await fetchRsc('R/bar', undefined, { unstable_base: { ...elements } });
+    expect(sentEtags()).toEqual({});
+  });
+
+  it('a slot sent again without a tag has none, even for an equal value', async () => {
+    testHoisted.elements = {
+      content: 'same',
+      [ETAGS_ID]: { content: IMMUTABLE_ETAG },
+    };
+    const base = await fetchRsc('R/first');
+    testHoisted.elements = { content: 'same' };
+    const result = await fetchRsc('R/second', undefined, {
+      unstable_base: base,
+    });
+    testHoisted.elements = {};
+
+    expect(isImmutableElement(result, 'content')).toBe(false);
+    await fetchRsc('R/third', undefined, { unstable_base: result });
+    expect(sentEtags()).toEqual({});
+  });
+
+  it('a record the filter left out cannot lend its tag to a kept value', () => {
+    const first = adoptElements({
+      content: 'same',
+      [ETAGS_ID]: { content: 'v1' },
+    });
+    const second = adoptElements({
+      content: 'same',
+      [ETAGS_ID]: { content: IMMUTABLE_ETAG },
+    });
+
+    const kept = combineElements(first, second, {
+      filter: () => false,
+    });
+
+    expect(collectEtags(kept)).toEqual({ content: 'v1' });
+  });
+
+  it('two records keep their own claims for one slot', async () => {
+    testHoisted.elements = {
+      page: <div>x</div>,
+      [ETAGS_ID]: { page: 'xxx' },
+    };
+    const current = await fetchRsc('R/x');
+    testHoisted.elements = {
+      page: <div>y</div>,
+      [ETAGS_ID]: { page: 'yyy' },
+    };
+    const prefetched = await fetchRsc('R/y');
+    testHoisted.elements = {};
+
+    await fetchRsc('R/x', undefined, { unstable_base: current });
+    expect(sentEtags()).toEqual({ page: 'xxx' });
+    await fetchRsc('R/y', undefined, { unstable_base: prefetched });
+    expect(sentEtags()).toEqual({ page: 'yyy' });
+  });
+
+  it('a prefetch without a base claims nothing', async () => {
     testHoisted.elements = { page: <div>b</div> };
-    await act(async () => {
-      await refetch('R/bar', undefined, {
-        unstable_swr: {
-          pin: () => false,
-          base: {
-            widget: <div>w</div>,
-            [`${ETAG_ID_PREFIX}widget`]: 'etag-widget',
-            page: <div>p</div>,
-            [`${ETAG_ID_PREFIX}page`]: 'etag-page-2',
-          },
-        },
-      });
-    });
+    await fetchRsc('R/bar');
 
     const lastCall = vi.mocked(globalThis.fetch).mock.calls.at(-1);
-    const headers = new Headers(
-      (lastCall?.[1] as RequestInit | undefined)?.headers,
-    );
-    const sent = JSON.parse(headers.get(ETAGS_HEADER) ?? '{}');
-    expect(sent.widget).toBe('etag-widget');
-    // for a key the base holds, the base's etag is claimed: an omission then
-    // proves the base copy current, and the merge falls back to it
-    expect(sent.page).toBe('etag-page-2');
-
-    view.unmount();
+    const headers = new Headers((lastCall?.[1] as RequestInit | undefined)?.headers);
+    expect(JSON.parse(headers.get(ETAGS_HEADER) ?? 'null')).toEqual({});
   });
 
-  it('caches the etag of a slot a response newly introduces in an instant-nav merge', async () => {
-    // A slot only the response introduces lands via the second swr commit,
-    // and its etag must enter the cache like any other.
+  it('combining a response patch preserves omitted values and validators', async () => {
     testHoisted.elements = {
-      page: <div>a</div>,
-      [`${ETAG_ID_PREFIX}page`]: IMMUTABLE_ETAG,
+      widget: <div>w</div>,
+      [ETAGS_ID]: { widget: 'etag-widget' },
     };
-    let refetch!: ReturnType<typeof useRefetch>;
-    const Capture = () => {
-      refetch = useRefetch();
-      return null;
-    };
-    const view = await renderApp(
-      <Root initialRscPath="R/foo">
-        <Capture />
-      </Root>,
-    );
-    await flush();
-
+    const base = await fetchRsc('R/base');
     testHoisted.elements = {
       page: <div>b</div>,
-      [`${ETAG_ID_PREFIX}page`]: IMMUTABLE_ETAG,
-      widget: <div>w</div>,
-      [`${ETAG_ID_PREFIX}widget`]: 'etag-widget',
+      [ETAGS_ID]: { page: 'etag-page-2' },
     };
-    await act(async () => {
-      await refetch('R/bar', undefined, {
-        unstable_swr: { pin: (key) => key === 'page' },
-      });
+    const response = await fetchRsc('R/bar', undefined, {
+      unstable_base: base,
     });
-    await flush();
+    const result = combineElements(base, response);
 
-    expect(fetchRscStore[CACHED_ETAGS]?.widget).toBe('etag-widget');
-    expect(fetchRscStore[CACHED_ETAGS]?.page).toBe(IMMUTABLE_ETAG);
+    expect(sentEtags()).toEqual({ widget: 'etag-widget' });
+    expect(result.widget).toBe(base.widget);
 
-    view.unmount();
+    testHoisted.elements = {};
+    await fetchRsc('R/baz', undefined, { unstable_base: result });
+    expect(sentEtags()).toEqual({ widget: 'etag-widget', page: 'etag-page-2' });
+  });
+
+  it('can receive a response patch without filling entries from its etag base', async () => {
+    testHoisted.elements = {
+      widget: 'cached',
+      sidebar: 0,
+      [ETAGS_ID]: { widget: 'widget-v1' },
+    };
+    const base = await fetchRsc('R/base');
+    testHoisted.elements = {
+      sidebar: 0,
+      page: 'returned',
+      [ETAGS_ID]: { page: 'page-v1' },
+    };
+    const patch = await fetchRsc('R/next', undefined, {
+      unstable_base: base,
+    });
+
+    expect(sentEtags()).toEqual({ widget: 'widget-v1' });
+    expect(patch).toEqual({ sidebar: 0, page: 'returned' });
+    expect(collectEtags(patch)).toEqual({ page: 'page-v1' });
+  });
+
+  it('sends a non-ASCII slot id in a header a browser accepts', async () => {
+    testHoisted.elements = {
+      'slice:日本': <div>s</div>,
+      [ETAGS_ID]: { 'slice:日本': IMMUTABLE_ETAG },
+    };
+    const base = await fetchRsc('R/base');
+    await fetchRsc('R/bar', undefined, { unstable_base: base });
+
+    const lastCall = vi.mocked(globalThis.fetch).mock.calls.at(-1);
+    const headers = new Headers((lastCall?.[1] as RequestInit | undefined)?.headers);
+    expect(headers.get(ETAGS_HEADER)).toMatch(/^[\x20-\x7e]*$/);
+    expect(sentEtags()).toEqual({ 'slice:日本': IMMUTABLE_ETAG });
   });
 });
 
 describe('unstable_buildElements', () => {
+  it('propagates source cancellation without producing an elements record', async () => {
+    await expect(
+      buildElements(
+        { cached: 'old' },
+        {
+          cached: { getEtag: async () => 'new', render: cancelRender },
+          sibling: { render: () => 'sibling' },
+        },
+      ),
+    ).rejects.toSatisfy(isRenderCancellation);
+  });
+
+  it('propagates application errors from source factories', async () => {
+    const failure = new Error('application failure');
+    await expect(
+      buildElements(
+        {},
+        {
+          broken: {
+            render: () => {
+              throw failure;
+            },
+          },
+        },
+      ),
+    ).rejects.toBe(failure);
+  });
+
   it('omits matched slots, attaches/clears tags, and maps immutable to the sentinel', async () => {
     const render = () => Promise.resolve('el');
     const { elements, etags } = await buildElements(

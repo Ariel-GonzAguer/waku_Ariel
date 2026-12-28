@@ -6,8 +6,10 @@ dist
 /packages/website/.vercel
 /packages/create-waku/templates
 .env.local
+/*.local.md
 .devcontainer
 .vscode
+*.code-workspace
 *.tsbuildinfo
 .cache
 .nvmrc

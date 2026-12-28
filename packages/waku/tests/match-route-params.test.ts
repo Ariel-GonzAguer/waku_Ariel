@@ -1,5 +1,7 @@
+import { expectType } from 'ts-expect';
+import type { TypeEqual } from 'ts-expect';
 import { describe, expect, test } from 'vitest';
-import { buildRouteHref } from '../src/router/isomorphic-utils/build-route-href.js';
+import { unstable_createRouteHref } from '../src/router/base-types.js';
 import { matchRouteParams } from '../src/router/isomorphic-utils/match-route-params.js';
 
 describe('matchRouteParams', () => {
@@ -48,24 +50,31 @@ describe('matchRouteParams', () => {
     expect(matchRouteParams('/docs/[...path]', '/docs')).toBeNull();
   });
 
-  test('strips route groups', () => {
-    expect(matchRouteParams('/(marketing)/about', '/about')).toEqual({});
-    expect(
-      matchRouteParams('/(marketing)/posts/[slug]', '/posts/hello'),
-    ).toEqual({ slug: 'hello' });
+  test('matches an exact path literally', () => {
+    const exact = { exactPath: true } as const;
+    expect(matchRouteParams('/exact/[slug]', '/exact/[slug]', exact)).toEqual({});
+    expect(matchRouteParams('/exact/[slug]', '/exact/x', exact)).toBeNull();
+    expect(matchRouteParams('/(g)/exact/v[...rest]', '/exact/v[...rest]', exact)).toEqual({});
   });
 
-  test('round-trips with buildRouteHref', () => {
-    const slugHref = buildRouteHref({
-      to: '/posts/[slug]',
+  test('strips route groups', () => {
+    expect(matchRouteParams('/(marketing)/about', '/about')).toEqual({});
+    expect(matchRouteParams('/(marketing)/posts/[slug]', '/posts/hello')).toEqual({
+      slug: 'hello',
+    });
+  });
+
+  test('round-trips with route href factories', () => {
+    const post = unstable_createRouteHref({ path: '/posts/[slug]' });
+    const slugHref = post({
       params: { slug: 'a b/c' },
     }).split(/[?#]/, 1)[0]!;
     expect(matchRouteParams('/posts/[slug]', slugHref)).toEqual({
       slug: 'a b/c',
     });
 
-    const catchAllHref = buildRouteHref({
-      to: '/docs/[...path]',
+    const docs = unstable_createRouteHref({ path: '/docs/[...path]' });
+    const catchAllHref = docs({
       params: { path: ['a b', 'c'] },
     }).split(/[?#]/, 1)[0]!;
     expect(matchRouteParams('/docs/[...path]', catchAllHref)).toEqual({
@@ -90,6 +99,16 @@ describe('matchRouteParams types', () => {
         const path: string[] = catchAllParams.path;
         void path;
       }
+      const exactParams = matchRouteParams('/exact/[slug]', '/exact/[slug]', {
+        exactPath: true,
+      });
+      if (exactParams) {
+        // @ts-expect-error an exact path has no params
+        void exactParams.slug;
+      }
+      const options: { exactPath?: true } = {};
+      const _maybeParams = matchRouteParams('/posts/[slug]', '/posts/x', options);
+      expectType<TypeEqual<typeof _maybeParams, {} | { slug: string } | null>>(true);
     };
     expect(typeof assertTypes).toBe('function');
   });

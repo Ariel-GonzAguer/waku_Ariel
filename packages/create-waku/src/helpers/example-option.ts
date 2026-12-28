@@ -1,5 +1,4 @@
 import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import type { ReadableStream } from 'stream/web';
 import pc from 'picocolors';
 import * as tar from 'tar';
@@ -20,15 +19,12 @@ async function isUrlOk(url: string): Promise<boolean> {
   }
 }
 
-/**
- * this is a part of the response type for github "Get a repository" API
- * @see {@link https://docs.github.com/en/rest/repos/repos?apiVersion=2022-11-28#get-a-repository|GitHub REST API}
- */
+// Part of the GitHub "Get a repository" API response type.
+// https://docs.github.com/en/rest/repos/repos?apiVersion=2022-11-28#get-a-repository
 interface GetRepoInfo {
-  /** A default branch of the repository */
   default_branch: string;
 }
-async function getRepoInfo(url: URL): Promise<RepoInfo | undefined> {
+async function fetchRepoInfo(url: URL): Promise<RepoInfo | undefined> {
   const [, username, name, t, _branch, ...file] = url.pathname.split('/');
   const filePath = file.join('/');
 
@@ -42,9 +38,7 @@ async function getRepoInfo(url: URL): Promise<RepoInfo | undefined> {
     (t === '' && _branch === undefined)
   ) {
     try {
-      const infoResponse = await fetch(
-        `https://api.github.com/repos/${username}/${name}`,
-      );
+      const infoResponse = await fetch(`https://api.github.com/repos/${username}/${name}`);
       if (infoResponse.status !== 200) {
         return;
       }
@@ -61,12 +55,7 @@ async function getRepoInfo(url: URL): Promise<RepoInfo | undefined> {
   }
 }
 
-function hasRepo({
-  username,
-  name,
-  branch,
-  filePath,
-}: RepoInfo): Promise<boolean> {
+function hasRepo({ username, name, branch, filePath }: RepoInfo): Promise<boolean> {
   const contentsUrl = `https://api.github.com/repos/${username}/${name}/contents`;
   const packagePath = `${filePath ? `/${filePath}` : ''}/package.json`;
 
@@ -87,33 +76,15 @@ async function downloadAndExtractRepo(
   root: string,
   { username, name, branch, filePath }: RepoInfo,
 ) {
-  await pipeline(
-    await downloadTarStream(
+  await tar.x({
+    input: await downloadTarStream(
       `https://codeload.github.com/${username}/${name}/tar.gz/${branch}`,
     ),
-    tar.x({
-      cwd: root,
-      strip: filePath ? filePath.split('/').length + 1 : 1,
-      filter: (p) =>
-        p.startsWith(
-          `${name}-${branch?.replace(/\//g, '-')}${
-            filePath ? `/${filePath}/` : '/'
-          }`,
-        ),
-    }),
-  );
-}
-
-function getValidURL(url: string): URL | undefined {
-  try {
-    return new URL(url);
-  } catch (error) {
-    const err = error as Error & { code: string | undefined };
-    if (err.code !== 'ERR_INVALID_URL') {
-      console.error(error);
-      process.exit(1);
-    }
-  }
+    cwd: root,
+    strip: filePath ? filePath.split('/').length + 1 : 1,
+    filter: (p) =>
+      p.startsWith(`${name}-${branch?.replace(/\//g, '-')}${filePath ? `/${filePath}/` : '/'}`),
+  });
 }
 
 type ParsedExampleOption = {
@@ -128,22 +99,14 @@ export async function parseExampleOption(
     return null;
   }
 
-  const repoUrl = getValidURL(example);
-
-  if (!repoUrl) {
-    console.error(
-      `Not a valid URL ${pc.red(
-        `"${example}"`,
-      )}. Please check the URL syntax and try again.`,
-    );
-    process.exit(1);
-  }
+  const repoUrl = new URL(
+    URL.canParse(example)
+      ? example
+      : `https://github.com/wakujs/waku-examples/tree/main/${example}`,
+  );
 
   // NOTE check github origin
-  if (
-    repoUrl.origin !== 'https://github.com' &&
-    repoUrl.origin !== 'https://www.github.com'
-  ) {
+  if (repoUrl.origin !== 'https://github.com' && repoUrl.origin !== 'https://www.github.com') {
     console.error(
       `Invalid URL: ${pc.red(
         `"${example}"`,
@@ -152,13 +115,11 @@ export async function parseExampleOption(
     process.exit(1);
   }
 
-  const repoInfo = await getRepoInfo(repoUrl);
+  const repoInfo = await fetchRepoInfo(repoUrl);
   // NOTE validate reproInfo
   if (!repoInfo) {
     console.error(
-      `Found invalid GitHub URL: ${pc.red(
-        `"${example}"`,
-      )}. Please fix the URL and try again.`,
+      `Found invalid GitHub URL: ${pc.red(`"${example}"`)}. Please fix the URL and try again.`,
     );
     process.exit(1);
   }
@@ -166,9 +127,7 @@ export async function parseExampleOption(
   // NOTE Do the repo exist?
   if (!(await hasRepo(repoInfo))) {
     console.error(
-      `Could not locate the repository for ${pc.red(
-        `"${example}"`,
-      )}. Please check that the repository exists and try again.`,
+      `Could not locate ${pc.red(`"${repoUrl.href}"`)}. Please check that it exists and try again.`,
     );
     process.exit(1);
   }

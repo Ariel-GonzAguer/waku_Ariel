@@ -1,13 +1,13 @@
 export {
-  unstable_defineRouter,
-  unstable_getRequest,
-  unstable_getHeaders,
-  unstable_getRscPath,
-  unstable_getRscParams,
-  unstable_rerenderRoute,
-  unstable_setNonce,
-  unstable_notFound,
-  unstable_redirect,
+  defineRouter as unstable_defineRouter,
+  combineRouters as unstable_combineRouters,
+  getRequest,
+  getRscPath as unstable_getRscPath,
+  getRscParams as unstable_getRscParams,
+  setNonce as unstable_setNonce,
+  requestNotFound,
+  requestRedirect,
+  requestRefresh,
 } from './define-router.js';
 export type { HandlerInterceptor } from './define-router.js';
 export { createPages } from './create-pages.js';
@@ -20,3 +20,7 @@ export type {
   CreateInterceptor,
 } from './create-pages.js';
 export { fsRouter } from './fs-router.js';
+export {
+  formatRouterRequest as unstable_formatRouterRequest,
+  parseRouterRequest as unstable_parseRouterRequest,
+} from './server-utils/router-request.js';

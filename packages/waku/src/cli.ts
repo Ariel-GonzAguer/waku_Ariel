@@ -1,8 +1,5 @@
-import { createRequire } from 'node:module';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
-
-const require = createRequire(new URL('.', import.meta.url));
 
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2),
@@ -28,9 +25,13 @@ const { values, positionals } = parseArgs({
 
 const cmd = positionals[0];
 
-async function run() {
+const run = async () => {
   if (values.version) {
-    const { version } = require('../package.json');
+    const {
+      default: { version },
+    } = await import('../package.json', {
+      with: { type: 'json' },
+    });
     console.log(version);
   } else if (values.help) {
     displayUsage();
@@ -47,16 +48,17 @@ async function run() {
   } else if (cmd === 'router') {
     const { runRouter } = await import('./lib/vite-rsc/cmd-router.js');
     await runRouter(positionals[1]);
-    process.exit(0);
+    process.exit();
   } else {
     if (cmd) {
       console.error('Unknown command:', cmd);
+      process.exitCode = 1;
     }
     displayUsage();
   }
-}
+};
 
-function displayUsage() {
+const displayUsage = () => {
   console.log(`
 Usage: waku [options] <command>
 
@@ -67,12 +69,12 @@ Commands:
   router      Router subcommands (run 'waku router' for details)
 
 Options:
-  -h, --host            Hostname to bind (e.g. 0.0.0.0)
+  -h, --host            Hostname to bind (default: localhost for dev, all interfaces for start)
   -p, --port            Port number for the server
   -v, --version         Display the version number
       --help            Display this help message
 `);
-}
+};
 
 run().catch((error) => {
   console.error(error);

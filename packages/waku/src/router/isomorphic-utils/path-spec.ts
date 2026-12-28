@@ -1,4 +1,4 @@
-export type PathSpecItem =
+type PathSpecItem =
   | { type: 'literal'; name: string }
   | { type: 'group'; name?: string; prefix?: string; suffix?: string }
   | { type: 'wildcard'; name?: string };
@@ -6,8 +6,8 @@ export type PathSpec = readonly PathSpecItem[];
 
 const SLUG_PATTERN = /^(.*?)\[([^\]]+)\](.*)$/;
 
-export const parsePathWithSlug = (path: string): PathSpec =>
-  path
+export function parsePathWithSlug(path: string): PathSpec {
+  return path
     .split('/')
     .filter(Boolean)
     .map((name) => {
@@ -17,6 +17,9 @@ export const parsePathWithSlug = (path: string): PathSpec =>
       }
       const [, prefix, inner, suffix] = match;
       if (inner!.startsWith('...')) {
+        if (prefix || suffix) {
+          throw new Error(`A catch-all param cannot have a prefix or suffix: ${path}`);
+        }
         return {
           type: 'wildcard' as const,
           name: inner!.slice(3),
@@ -29,12 +32,19 @@ export const parsePathWithSlug = (path: string): PathSpec =>
         ...(suffix ? { suffix } : {}),
       };
     });
+}
 
-/** Convert a path spec to a string for the path */
-export const pathSpecAsString = (path: PathSpec) => {
+export function parseExactPath(path: string): PathSpec {
+  return path
+    .split('/')
+    .filter(Boolean)
+    .map((name) => ({ type: 'literal', name }));
+}
+
+export function pathSpecAsString(pathSpec: PathSpec) {
   return (
     '/' +
-    path
+    pathSpec
       .map((item) => {
         if (item.type === 'literal') {
           return item.name;
@@ -48,7 +58,44 @@ export const pathSpecAsString = (path: PathSpec) => {
       })
       .join('/')
   );
+}
+
+// The spelling a browser sends for path text, with `%` escaped too.
+export function encodePath(text: string): string {
+  return text.replace(/[\p{Cc} "#%<>?`{}]|\P{ASCII}+/gu, encodeURIComponent);
+}
+
+// A param value spelled as path text, with the separators in it escaped.
+export function encodeParam(text: string): string {
+  return encodePath(text).replace(/[/\\]/g, encodeURIComponent);
+}
+
+const decodeParam = (segment: string) => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
 };
+
+// Static file servers decode the URL, so each segment must decode to a safe file name.
+export function decodeFileName(fileName: string): string {
+  return fileName
+    .split('/')
+    .map((segment) => {
+      const decoded = decodeParam(segment);
+      if (
+        decoded === null ||
+        /[/\\]|\p{Cc}/u.test(decoded) ||
+        decoded === '.' ||
+        decoded === '..'
+      ) {
+        throw new Error('Invalid file name: ' + fileName);
+      }
+      return decoded;
+    })
+    .join('/');
+}
 
 const matchSpecSegment = (
   spec: Exclude<PathSpecItem, { type: 'wildcard' }>,
@@ -56,57 +103,48 @@ const matchSpecSegment = (
   mapping: Record<string, string | string[]>,
 ): boolean => {
   if (spec.type === 'literal') {
-    return spec.name === segment;
+    return encodePath(spec.name) === segment;
   }
   if (segment === undefined) {
     return false;
   }
-  const prefix = spec.prefix ?? '';
-  const suffix = spec.suffix ?? '';
-  if (prefix || suffix) {
-    if (!segment.startsWith(prefix) || !segment.endsWith(suffix)) {
-      return false;
-    }
-    const value = segment.slice(
-      prefix.length,
-      suffix ? -suffix.length : undefined,
-    );
-    if (!value) {
-      return false;
-    }
-    if (spec.name) {
-      mapping[spec.name] = value;
-    }
-  } else if (spec.name) {
-    mapping[spec.name] = segment;
+  const prefix = encodePath(spec.prefix ?? '');
+  const suffix = encodePath(spec.suffix ?? '');
+  if (!segment.startsWith(prefix) || !segment.endsWith(suffix)) {
+    return false;
+  }
+  const value = decodeParam(segment.slice(prefix.length, suffix ? -suffix.length : undefined));
+  if (!value) {
+    return false;
+  }
+  if (spec.name) {
+    mapping[spec.name] = value;
   }
   return true;
 };
 
-/**
- * Helper function to get the path mapping from the path spec and the pathname.
- *
- * @param pathSpec
- * @param pathname - route as a string
- * @example
- * getPathMapping(
- *   [
- *     { type: 'literal', name: 'foo' },
- *     { type: 'group', name: 'a' },
- *   ],
- *   '/foo/bar',
- * );
- * // => { a: 'bar' }
- */
-export const getPathMapping = (
+export function getPathSegments(pathname: string) {
+  if (!pathname.startsWith('/')) {
+    return null;
+  }
+  const actual = pathname === '/' ? [] : pathname.slice(1).split('/');
+  return actual.includes('') ? null : actual;
+}
+
+export function getPathMapping(
   pathSpec: PathSpec,
   pathname: string,
-): Record<string, string | string[]> | null => {
-  const actual = pathname.split('/').filter(Boolean);
+): Record<string, string | string[]> | null {
+  const segments = getPathSegments(pathname);
+  return segments && getPathMappingFromSegments(pathSpec, segments);
+}
+
+export function getPathMappingFromSegments(
+  pathSpec: PathSpec,
+  actual: readonly string[],
+): Record<string, string | string[]> | null {
   if (pathSpec.length > actual.length) {
-    const wildcardIndex = pathSpec.findIndex(
-      (spec) => spec.type === 'wildcard',
-    );
+    const wildcardIndex = pathSpec.findIndex((spec) => spec.type === 'wildcard');
     if (wildcardIndex === -1) {
       return null;
     }
@@ -161,12 +199,34 @@ export const getPathMapping = (
       return null;
     }
   }
+  const values: string[] = [];
+  for (const segment of actual.slice(wildcardStartIndex, wildcardEndIndex + 1)) {
+    const value = decodeParam(segment);
+    if (value === null) {
+      return null;
+    }
+    values.push(value);
+  }
   const wildcardName = pathSpec[wildcardStartIndex]!.name;
   if (wildcardName) {
-    mapping[wildcardName] = actual.slice(
-      wildcardStartIndex,
-      wildcardEndIndex + 1,
-    );
+    mapping[wildcardName] = values;
   }
   return mapping;
-};
+}
+
+const escapeRegExp = (s: string) => s.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+
+export function pathSpecToRegExpSource(pathSpec: PathSpec) {
+  const parts = pathSpec.map((item) => {
+    if (item.type === 'literal') {
+      return escapeRegExp(encodePath(item.name));
+    } else if (item.type === 'group') {
+      const prefix = escapeRegExp(encodePath(item.prefix ?? ''));
+      const suffix = escapeRegExp(encodePath(item.suffix ?? ''));
+      return `${prefix}([^/]+)${suffix}`;
+    } else {
+      return `(.*)`;
+    }
+  });
+  return `^/${parts.join('/')}$`;
+}

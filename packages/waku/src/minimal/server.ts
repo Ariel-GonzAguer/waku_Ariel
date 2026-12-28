@@ -1,68 +1,27 @@
-import type {
-  Unstable_Handlers as Handlers,
-  Unstable_ServerEntry as ServerEntry,
+import type { buildElements } from '../lib/utils-server/build-elements.js';
+
+export {
+  cancelRender as unstable_cancelRender,
+  cancelRenderStream as unstable_cancelRenderStream,
+  hasRenderCancellationDigest as unstable_hasRenderCancellationDigest,
+  isRenderCancellation as unstable_isRenderCancellation,
+} from '../lib/utils-isomorphic/render-cancellation.js';
+export { createWeakPromise as unstable_createWeakPromise } from '../lib/utils-server/weak-promise.js';
+
+export type {
+  Handlers as Unstable_Handlers,
+  HandleRequest as Unstable_HandleRequest,
+  HandleBuild as Unstable_HandleBuild,
+  RenderRsc as Unstable_RenderRsc,
+  RenderHtml as Unstable_RenderHtml,
+  RenderHtmlFallback as Unstable_RenderHtmlFallback,
 } from '../lib/types.js';
-import { IMMUTABLE_ETAG, isValidEtag } from '../lib/utils/etags.js';
-import type { Etags } from '../lib/utils/etags.js';
+export type { Etags as Unstable_Etags } from '../lib/utils-isomorphic/etags.js';
+export { buildElements as unstable_buildElements } from '../lib/utils-server/build-elements.js';
+export { formatRscUrl as unstable_formatRscUrl } from '../lib/utils-isomorphic/rsc-path.js';
+export { parseRequest as unstable_parseRequest } from '../lib/utils-server/request-url.js';
 
-export function unstable_defineHandlers(handlers: Handlers) {
-  return handlers;
-}
+export type { ElementSource as Unstable_ElementSource } from '../lib/utils-server/build-elements.js';
 
-export function unstable_defineServerEntry(fns: ServerEntry) {
-  return fns;
-}
-
-export type Unstable_Etags = Etags;
-
-export type Unstable_ElementSource = {
-  immutable?: boolean;
-  getEtag?: (() => Promise<string | undefined>) | undefined;
-  render: () => unknown | Promise<unknown>;
-};
-
-export type Unstable_BuiltElements = {
-  elements: Record<string, unknown>;
-  etags: Etags;
-};
-
-export const unstable_buildElements = async (
-  clientEtags: Etags,
-  elementSources: Record<string, Unstable_ElementSource>,
-): Promise<Unstable_BuiltElements> => {
-  const elements: Record<string, unknown> = {};
-  const etags: Etags = {};
-  await Promise.all(
-    Object.entries(elementSources).map(async ([slotId, elementSource]) => {
-      // keep only header-safe etags; '' (the clear sentinel) and invalid mean no etag
-      const rawEtag = elementSource.immutable
-        ? IMMUTABLE_ETAG
-        : await elementSource.getEtag?.();
-      const etag = isValidEtag(rawEtag) ? rawEtag : undefined;
-      if (etag !== undefined && etag === clientEtags[slotId]) {
-        return;
-      }
-      elements[slotId] = await elementSource.render();
-      if (etag !== undefined) {
-        etags[slotId] = etag;
-      } else if (clientEtags[slotId] !== undefined) {
-        // clear the client's now-stale tag
-        etags[slotId] = '';
-      }
-    }),
-  );
-  return { elements, etags };
-};
-
-// Expose internal APIs
-// Subject to change without notice
-export {
-  base64ToBytes as unstable_base64ToBytes,
-  bytesToBase64 as unstable_bytesToBase64,
-} from '../lib/utils/base64-web.js';
-export {
-  createCustomError as unstable_createCustomError,
-  getErrorInfo as unstable_getErrorInfo,
-} from '../lib/utils/custom-errors.js';
-export { getGrouplessPath as unstable_getGrouplessPath } from '../lib/utils/create-pages.js';
-export { isIgnoredPath as unstable_isIgnoredPath } from '../lib/utils/fs-router.js';
+/** An element record and its etags, with slots held by the client omitted. */
+export type Unstable_BuiltElements = Awaited<ReturnType<typeof buildElements>>;

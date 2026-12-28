@@ -1,0 +1,177 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import rsc from '@vitejs/plugin-rsc';
+import type { HotPayload, InlineConfig, ViteDevServer } from 'vite';
+import { createServer, isFileLoadingAllowed, normalizePath, resolveConfig } from 'vite';
+import { afterAll, beforeAll, expect, onTestFinished, test, vi } from 'vitest';
+import {
+  VITE_DEFAULT_FS_DENY_FOR_TEST,
+  privateDirPlugin,
+} from '../src/lib/vite-plugins/private-dir.js';
+
+const root = normalizePath(mkdtempSync(path.join(tmpdir(), 'waku (private) [dir]+')));
+const inlineConfig = (overrides: InlineConfig = {}): InlineConfig => ({
+  root,
+  configFile: false,
+  logLevel: 'silent',
+  plugins: [privateDirPlugin({ privateDir: 'private' })],
+  ...overrides,
+});
+
+let server: ViteDevServer;
+let port: number;
+
+const requestStatus = (rawPath: string, serverPort = port) =>
+  new Promise<number>((resolve, reject) => {
+    http
+      .get({ host: '127.0.0.1', port: serverPort, path: rawPath }, (res) => {
+        res.resume();
+        resolve(res.statusCode!);
+      })
+      .on('error', reject);
+  });
+
+const startRscServer = async () => {
+  const rscRoot = normalizePath(mkdtempSync(path.join(tmpdir(), 'waku-rsc-')));
+  mkdirSync(`${rscRoot}/private`);
+  mkdirSync(`${rscRoot}/src`);
+  writeFileSync(`${rscRoot}/private/secret.ts`, 'export const secret = 1;');
+  writeFileSync(`${rscRoot}/src/page.ts`, 'export const page = 1;');
+  const rscServer = await createServer({
+    root: rscRoot,
+    configFile: false,
+    logLevel: 'silent',
+    server: { host: '127.0.0.1' },
+    plugins: [rsc({ serverHandler: false }), privateDirPlugin({ privateDir: 'private' })],
+  });
+  onTestFinished(async () => {
+    await rscServer.close();
+    rmSync(rscRoot, { recursive: true, force: true });
+  });
+  await rscServer.listen();
+  const rscPort = (rscServer.httpServer!.address() as AddressInfo).port;
+  return { rscRoot, rscServer, rscPort };
+};
+
+beforeAll(async () => {
+  for (const [file, content] of [
+    ['private/hi.txt', 'hello'],
+    ['private/nested/.secret.json', '{}'],
+    ['src/hi.txt', 'public'],
+    ['.env', 'KEY=value'],
+  ] as const) {
+    mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    writeFileSync(path.join(root, file), content);
+  }
+  server = await createServer(
+    inlineConfig({
+      server: { host: '127.0.0.1' },
+      resolve: { alias: [{ find: '/shared', replacement: `${root}/private` }] },
+    }),
+  );
+  await server.listen();
+  port = (server.httpServer!.address() as AddressInfo).port;
+});
+
+afterAll(async () => {
+  await server.close();
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('refuses files under privateDir however the request names them', async () => {
+  for (const rawPath of [
+    '/private/hi.txt',
+    '/private/nested/.secret.json',
+    '/private/hi.txt?raw',
+    '/%70rivate/hi.txt',
+    `/@fs${pathToFileURL(root).pathname}/private/hi.txt`,
+    encodeURI(`/@fs/../abcd${root}/private/hi.txt`),
+    '/shared/hi.txt',
+  ]) {
+    expect(await requestStatus(rawPath), rawPath).toBe(403);
+  }
+});
+
+test('keeps serving other files and routes', async () => {
+  expect(await requestStatus('/src/hi.txt')).toBe(200);
+  expect(await requestStatus('/private/account')).toBe(404);
+});
+
+test("keeps Vite's default deny list", async () => {
+  expect(await requestStatus('/.env')).toBe(403);
+  const config = await resolveConfig({ root, configFile: false, logLevel: 'silent' }, 'serve');
+  expect(config.server.fs.deny).toEqual(VITE_DEFAULT_FS_DENY_FOR_TEST);
+});
+
+test("keeps the user's deny list", async () => {
+  const config = await resolveConfig(
+    inlineConfig({ server: { fs: { deny: ['*.secret'] } } }),
+    'serve',
+  );
+  expect(config.server.fs.deny).toEqual(['*.secret', expect.any(String)]);
+  expect(isFileLoadingAllowed(config as never, `${root}/private/hi.txt`)).toBe(false);
+  expect(isFileLoadingAllowed(config as never, `${root}/Private/hi.txt`)).toBe(false);
+  expect(isFileLoadingAllowed(config as never, `${root}/src/hi.txt`)).toBe(true);
+});
+
+test('denies a custom privateDir only', async () => {
+  const config = await resolveConfig(
+    inlineConfig({ plugins: [privateDirPlugin({ privateDir: 'secrets' })] }),
+    'serve',
+  );
+  expect(isFileLoadingAllowed(config as never, `${root}/secrets/hi.txt`)).toBe(false);
+  expect(isFileLoadingAllowed(config as never, `${root}/private/hi.txt`)).toBe(true);
+  expect(isFileLoadingAllowed(config as never, `${root}/src/secrets/hi.txt`)).toBe(true);
+});
+
+test('refuses an absolute privateDir', () => {
+  expect(() => privateDirPlugin({ privateDir: `${root}/private` })).toThrow(
+    'privateDir must be relative to the project root',
+  );
+});
+
+test("keeps private modules out of plugin-rsc's source map endpoint", async () => {
+  const { rscRoot, rscServer, rscPort } = await startRscServer();
+  const requestSourceMapStatus = async (file: string) => {
+    const environment = rscServer.environments.rsc!;
+    const id = (await environment.pluginContainer.resolveId(file))!.id;
+    await environment.transformRequest(id);
+    return requestStatus(
+      `/__vite_rsc_findSourceMapURL?environmentName=Server&filename=${encodeURIComponent(id)}`,
+      rscPort,
+    );
+  };
+  expect(await requestSourceMapStatus(`${rscRoot}/private/secret.ts`)).toBe(403);
+  expect(await requestSourceMapStatus(`${rscRoot}/src/page.ts`)).toBe(200);
+});
+
+test('refuses a request target that plugin-rsc cannot parse', async () => {
+  const { rscPort } = await startRscServer();
+  expect(await requestStatus('//', rscPort)).toBe(400);
+});
+
+test("keeps a private module's source from the browser when its transform fails", async () => {
+  const { rscRoot, rscServer } = await startRscServer();
+  const environment = rscServer.environments.rsc!;
+  const file = `${rscRoot}/private/secret.ts`;
+  // hotUpdate gets a changed file's modules only when the module graph has them
+  await environment.transformRequest(file);
+  const sendToBrowser = vi.spyOn(rscServer.environments.client.hot, 'send');
+  // Vite ends a failed update by reporting the error on the environment's own
+  // channel, which for `rsc` prints it in the terminal.
+  const reported = new Promise<void>((resolve) => {
+    vi.spyOn(environment.hot, 'send').mockImplementation((payload: HotPayload | string) => {
+      if (typeof payload !== 'string' && payload.type === 'error') {
+        resolve();
+      }
+    });
+  });
+  writeFileSync(file, 'export const secret = 1 +;');
+  rscServer.watcher.emit('change', file);
+  await reported;
+  expect(JSON.stringify(sendToBrowser.mock.calls)).not.toContain('secret = 1');
+});

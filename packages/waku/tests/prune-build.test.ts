@@ -8,7 +8,7 @@ vi.mock('node:fs/promises', () => ({
   rm: (...args: unknown[]) => rm(...args),
 }));
 
-const { pruneBuildOutput } = await import('../src/lib/utils/prune-build.js');
+const { pruneBuildOutput } = await import('../src/lib/utils-build/prune-build.js');
 
 type RscBundle = Parameters<typeof pruneBuildOutput>[0]['rscBundle'];
 
@@ -22,6 +22,7 @@ const makeBundle = (
         type: 'chunk';
         fileName: string;
         facadeModuleId?: string | null;
+        moduleIds?: string[];
         isEntry?: boolean;
         isDynamicEntry?: boolean;
         name?: string;
@@ -40,6 +41,7 @@ const makeBundle = (
         type: 'chunk',
         fileName: item.fileName,
         facadeModuleId: item.facadeModuleId ?? null,
+        moduleIds: item.moduleIds ?? [],
         isEntry: item.isEntry ?? false,
         isDynamicEntry: item.isDynamicEntry ?? false,
         name: item.name ?? item.fileName.replace(/\..*$/, ''),
@@ -66,7 +68,6 @@ describe('pruneBuildOutput', () => {
     writeFile.mockClear();
     rm.mockClear();
     const bundle = makeBundle([
-      { type: 'chunk', fileName: 'build.js', isEntry: true, name: 'build' },
       // Static page chunk + its CSS asset.
       {
         type: 'chunk',
@@ -84,6 +85,7 @@ describe('pruneBuildOutput', () => {
       distDir: DIST,
       rscBundle: bundle,
       prunableFiles: ['pages/static.tsx'],
+      serverReferenceModuleIds: new Set(),
     });
 
     expect(stubbedChunks).toContain('static-page.js');
@@ -93,11 +95,36 @@ describe('pruneBuildOutput', () => {
     });
   });
 
+  it('keeps a static chunk that holds a server function, with its imports', async () => {
+    const bundle = makeBundle([
+      {
+        type: 'chunk',
+        fileName: 'static-layout.js',
+        facadeModuleId: '/proj/src/pages/_layout.tsx',
+        moduleIds: ['/proj/src/pages/_layout.tsx'],
+        isDynamicEntry: true,
+        imports: ['nav.js'],
+      },
+      { type: 'chunk', fileName: 'nav.js', moduleIds: ['/proj/src/nav.tsx'] },
+    ]);
+
+    const { stubbedChunks } = await pruneBuildOutput({
+      rootDir: ROOT,
+      srcDir: SRC,
+      distDir: DIST,
+      rscBundle: bundle,
+      prunableFiles: ['pages/_layout.tsx'],
+      serverReferenceModuleIds: new Set(['/proj/src/pages/_layout.tsx']),
+    });
+
+    expect(stubbedChunks).not.toContain('static-layout.js');
+    expect(stubbedChunks).not.toContain('nav.js');
+  });
+
   it('keeps assets that are also referenced by a kept chunk', async () => {
     writeFile.mockClear();
     rm.mockClear();
     const bundle = makeBundle([
-      { type: 'chunk', fileName: 'build.js', isEntry: true, name: 'build' },
       {
         type: 'chunk',
         fileName: 'static-page.js',
@@ -121,6 +148,7 @@ describe('pruneBuildOutput', () => {
       distDir: DIST,
       rscBundle: bundle,
       prunableFiles: ['pages/static.tsx'],
+      serverReferenceModuleIds: new Set(),
     });
 
     expect(stubbedChunks).toContain('static-page.js');

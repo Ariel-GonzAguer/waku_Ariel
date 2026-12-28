@@ -20,9 +20,7 @@ export const Navigation = ({ isHome }: NavigationProps) => {
   return (
     <nav
       className={cx(
-        isMenuOpen
-          ? 'pointer-events-auto opacity-100'
-          : 'pointer-events-none opacity-0',
+        isMenuOpen ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0',
         'xl:pointer-events-auto! xl:z-9999 fixed inset-0 z-90 flex shrink-0 flex-col overflow-clip border-gray-800 bg-gray-950 transition-opacity duration-300 ease-in-out xl:bottom-auto xl:left-0 xl:right-auto xl:top-0 xl:h-screen xl:border-r xl:opacity-100',
       )}
     >
@@ -54,7 +52,7 @@ export const Navigation = ({ isHome }: NavigationProps) => {
             The minimal React framework
           </div>
         </div>
-        <div className="relative flex max-h-full w-full max-w-[16rem] flex-col gap-0.5 md:left-auto xl:grow xl:gap-1.5">
+        <div className="relative flex max-h-full w-full max-w-64 flex-col gap-0.5 md:left-auto xl:grow xl:gap-1.5">
           {docs.map((link) => {
             return isHome ? (
               <DocLink key={link.to} link={link} />
@@ -63,7 +61,7 @@ export const Navigation = ({ isHome }: NavigationProps) => {
             );
           })}
         </div>
-        <ul className="relative z-100 mx-auto flex w-full max-w-[16rem] shrink-0 flex-col items-center justify-center gap-3 text-center">
+        <ul className="relative z-100 mx-auto flex w-full max-w-64 shrink-0 flex-col items-center justify-center gap-3 text-center">
           {links.map((link) => {
             return <MenuLink key={link.to} link={link} />;
           })}
@@ -74,7 +72,7 @@ export const Navigation = ({ isHome }: NavigationProps) => {
   );
 };
 
-const logoClassNames = `mx-auto block w-full max-w-[12.5rem]`;
+const logoClassNames = `mx-auto block w-full max-w-50`;
 
 type LinkProps = {
   link: {
@@ -110,15 +108,26 @@ const DocLink = ({ link }: LinkProps) => {
 
   return (
     <div>
-      <button
-        onClick={() => {
+      <a
+        href={link.to}
+        onClick={(event) => {
+          if (
+            event.button !== 0 ||
+            event.metaKey ||
+            event.ctrlKey ||
+            event.shiftKey ||
+            event.altKey
+          ) {
+            return;
+          }
+          event.preventDefault();
           scrollTo(link.to?.split('/#')?.[1] as string);
           setIsMenuOpen(false);
         }}
         className={linkClassNames}
       >
         {link.label}
-      </button>
+      </a>
     </div>
   );
 };
@@ -157,10 +166,7 @@ export const MenuLink = ({ link }: LinkProps) => {
         )}
       >
         {link.icon && (
-          <Icon
-            icon={link.icon}
-            className="size-5 shrink-0 fill-current object-contain"
-          />
+          <Icon icon={link.icon} className="size-5 shrink-0 fill-current object-contain" />
         )}
         <span className="text-sm font-bold">{link.label}</span>
       </Element>

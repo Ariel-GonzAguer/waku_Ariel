@@ -9,15 +9,24 @@ export function assertLayoutPropsTyping(
   rootProps: LayoutProps<'/'>,
   layoutOnlyProps: LayoutProps<'/cache-check'>,
   dynamicProps: LayoutProps<'/dynamic-layout/[id]'>,
+  sharedProps: LayoutProps<'/shared-layout/[lang]'>,
+  staticPathsProps: LayoutProps<'/i18n/[lang]'>,
 ) {
   void rootProps.children;
   void layoutOnlyProps.children;
   void dynamicProps.children;
   // a dynamic layout path derives its own param via RouteParams
-  const id: string = dynamicProps.id;
+  const id: string = dynamicProps.params.id;
   void id;
   // @ts-expect-error a child page param ([sub]) does not leak into the layout
-  void dynamicProps.sub;
+  void dynamicProps.params.sub;
+  const sharedLang: string | undefined = sharedProps.params.lang;
+  void sharedLang;
+  // @ts-expect-error a static layout shared by dynamic pages lacks its param
+  const sharedLangString: string = sharedProps.params.lang;
+  void sharedLangString;
+  const staticPathsLang: string = staticPathsProps.params.lang;
+  void staticPathsLang;
 }
 
 // @ts-expect-error an unknown layout path is not a known layout

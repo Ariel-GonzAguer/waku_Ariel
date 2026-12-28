@@ -56,10 +56,14 @@ export const DashboardButton = () => {
 };
 ```
 
-`router.prefetch()` accepts the same targets as `router.push()`: a typed route href (autocompleted from your routes), or a structured `{ to, params, search, hash }` target for prefetching a dynamic route. For a computed string that is not a known route, cast it with `as Unstable_RouteHref`.
+`router.prefetch()` accepts the same URL strings as `router.push()`. Use a local href factory for typed params and search:
 
 ```tsx
-router.prefetch({ to: '/posts/[slug]', params: { slug } });
+import { unstable_createRouteHref as createRouteHref } from 'waku/router';
+
+const post = createRouteHref({ path: '/posts/[slug]' });
+
+router.prefetch(post({ params: { slug } }));
 ```
 
 For navigating to dynamic routes with typed params, see [Typed Routes](/guides/typed-routes).
@@ -91,6 +95,10 @@ Both props take an options object. Passing an empty object enables prefetching w
 - `mode: 'always'` (the default) fetches on the first trigger and dedupes repeat triggers for the same path and query within the `ttl`. Within the `ttl`, navigation reuses the prefetched response without another request.
 - `mode: 'once'` fetches a route at most once per session, ignoring the query. Its main purpose is to warm the route's static parts, which cannot change within a build, so instant navigation can paint them even on the route's first visit. Warmed routes are kept in a bounded store, so a long session may eventually fetch a route again.
 - `ttl` sets how long a prefetched response stays reusable, in milliseconds (default: 60000).
+
+A repeat prefetch sends the etags of the stored response, so the server only renders and sends what changed.
+
+A server function call ends the reuse early for dynamic routes: when it settles, their prefetched responses are dropped, so a navigation after a mutation fetches the route again. Prefetched responses of static routes are kept, as are the etags and static parts that the prefetches taught. A navigation that starts while the call is pending is not covered: it can reuse a prefetched response, and a fetch can be answered from before the mutation. Start it after the call settles when the page must reflect the change.
 
 The same options work with `router.prefetch(to, options)`.
 
@@ -134,7 +142,7 @@ The page it streams in is an ordinary dynamic route:
 ```tsx
 import type { PageProps } from 'waku/router';
 
-export default async function Post({ id }: PageProps<'/posts/[id]'>) {
+export default async function Post({ params: { id } }: PageProps<'/posts/[id]'>) {
   const post = await loadPost(id); // request-specific work
   return <article>{post.body}</article>;
 }
@@ -154,20 +162,28 @@ import { useRouter } from 'waku';
 export const PostButton = () => {
   const router = useRouter();
   return (
-    <button onClick={() => router.push('/posts/1', { unstable_instant: true })}>
-      Post 1
-    </button>
+    <button onClick={() => router.push('/posts/1', { unstable_instant: true })}>Post 1</button>
   );
 };
 ```
+
+Both return a promise that resolves once the requested navigation has been handled, including when a newer navigation supersedes it. Cached content and same-route updates can avoid a network request.
+
+Ready redirects and not-found intents targeting another app route are followed before the navigation promise resolves. An intent recorded with `requestRedirect()` or `requestNotFound()` that arrives after the route commits is followed separately; the navigation promise does not wait for it.
+
+A missing route depends on who answers the request. A Waku server can send the 404 page as the first response. Where the first request instead reports a missing route, the client fetches the custom 404 page itself. In both cases, navigation handles the `/404` route while the address bar keeps the URL that was requested. Without a custom 404 route, the promise rejects and the built-in Not Found page is shown.
+
+An absolute redirect hands navigation to the browser without rejecting the promise. Navigation failures reject and are rendered through `ErrorBoundary`, so catch failures when calling these methods programmatically. The promise resolves without a return value and does not wait for React to finish rendering the destination, so the address bar may still show the previous URL when it resolves.
 
 When the shell is cached, the layout and the `Loading...` fallback appear with no round trip, and the post's content streams into the fallback once the server responds. When the shell is **not** cached, the navigation falls back to normal behavior: the current page stays put until the response arrives, so there is no blank flash.
 
 The `<Suspense>` boundary decides how localized the loading state is. Wrapping the whole page area (as above) swaps the page for a skeleton; wrapping only a dynamic slice inside an otherwise-static page leaves the rest in place and shows the skeleton for just that slice.
 
-Because an instant navigation commits before the server responds, it reconciles afterward: a server redirect updates the URL to the redirect target, while a not-found (404) response keeps the attempted URL, so the 404 page shows at the address the user tried.
+Because an instant navigation commits before the server responds, it reconciles afterward: a server redirect updates the URL to the redirect target, while a not-found (404) response keeps the requested URL, so the 404 page shows at the address the user tried.
 
-Instant navigation commits urgently rather than inside a React transition, since a transition would suppress the immediate skeleton. A custom `unstable_startTransition` therefore does not run for instant links, and `useNavigationStatus_UNSTABLE()` does not report `pending` for them; drive pending UI from route-change events instead.
+An instant navigation that can commit from cache, or that needs no fetch, commits urgently rather than inside a React transition, since a transition would suppress the immediate skeleton. A `<ViewTransition>` therefore does not animate that commit. When the shell is not cached, navigation waits for the response and commits the destination in a transition; `useNavigationStatus_UNSTABLE()` reports `pending` for that wait. When the cache commit is available, the shell itself is the pending state.
+
+When an instant navigation paints a cached shell, the dynamic slots the client already had lose their etags, including slots from earlier pages and slots that opted in with [`unstable_getEtag`](/guides/explicit-caching#etags-skipping-unchanged-payloads). The next regular navigation or server function call that includes such a slot has the server render and send it again, and the slot gets its etag back. Prefetches are not affected, because they send the etags of the prefetched response. Instant navigation suits dynamic parts that change often or are cheap to render. If your app relies on etags to skip costly dynamic slots, pair them with `cache.rsc` so the server replays the cached subtree instead of rendering it again, or do not use `unstable_instant`.
 
 ## Pending UI
 
@@ -181,7 +197,7 @@ import { useNavigationStatus_UNSTABLE as useNavigationStatus } from 'waku/router
 export const PendingIndicator = () => {
   const { pending } = useNavigationStatus();
   return (
-    <span aria-hidden style={{ opacity: pending ? 1 : 0 }}>
+    <span aria-hidden style={{ opacity: pending ? 1 : 0, pointerEvents: 'none' }}>
       Loading...
     </span>
   );
@@ -189,41 +205,62 @@ export const PendingIndicator = () => {
 ```
 
 ```tsx
-import { Link } from 'waku';
+'use client';
+
+import { Link as WakuLink } from 'waku';
+import type { LinkProps } from 'waku/router/client';
 import { PendingIndicator } from './pending-indicator';
 
-export const NavLink = () => (
-  <Link to="/reports">
-    Reports
+export const PendingLink = ({ children, ...props }: LinkProps) => (
+  <WakuLink {...props}>
+    {children}
     <PendingIndicator />
-  </Link>
+  </WakuLink>
 );
 ```
 
-`useNavigationStatus_UNSTABLE()` must be called from a Client Component rendered inside the `<Link>`, which means the indicator lives inside the `<a>`. Keep it non-interactive and `aria-hidden` (as above), since it becomes part of the link's accessible name and click target; to render pending UI outside the anchor, drive it from route-change events instead. Called outside any `<Link>`, the hook returns an empty object (not `{ pending: false }`).
+Use `PendingLink` where a link needs an indicator. Keep the indicator non-interactive and `aria-hidden` (as above) so it does not affect the link's accessible name or introduce a nested interactive target.
 
-## Custom Transitions
+`useNavigationStatus_UNSTABLE()` must be called from a Client Component rendered inside the `<Link>` because the status belongs to the nearest link. It does not observe programmatic navigation, browser back and forward, or a link with a custom transition. Instant links report `pending` when they fall back to waiting for a response; a cache commit does not, because the shell itself is the pending state. Called outside any `<Link>`, the hook returns an empty object (not `{ pending: false }`).
 
-For advanced navigation effects, pass `unstable_startTransition` to control how Waku starts the route transition. One common use case is integrating the browser View Transitions API:
+## Observe Route Changes
+
+`useRouter().unstable_events` was removed. For pending UI on a link, use `useNavigationStatus_UNSTABLE()` above. For view tracking, observe the committed route fields:
 
 ```tsx
 'use client';
 
-import type { ComponentProps } from 'react';
-import { Link as WakuLink } from 'waku';
+import { useEffect } from 'react';
+import { useRouter } from 'waku';
 
-const startViewTransition =
-  typeof document !== 'undefined' && document.startViewTransition
-    ? (fn: () => void) => {
-        document.startViewTransition(fn);
-      }
-    : undefined;
+export const NavigationLogger = () => {
+  const { path, query, hash } = useRouter();
+  useEffect(() => {
+    console.log('viewed route', { path, query, hash });
+  }, [path, query, hash]);
+  return null;
+};
+```
 
-export const Link = (props: ComponentProps<typeof WakuLink>) => (
-  <WakuLink {...props} unstable_startTransition={startViewTransition} />
+The effect runs for the initial route and whenever the current route fields change. It does not run again for `reload()` or navigation to the same URL, and it does not observe the start of a navigation. Instant navigation commits the requested route before reconciliation, so a redirected instant navigation logs the optimistic route and then the reconciled one; keep the previous value if you only want landings.
+
+Catch the promises returned by programmatic `push`, `replace`, and `reload` calls to handle fetch errors. There is no global failure callback for `<Link>` or browser back and forward; failed navigations surface through `ErrorBoundary` from `waku/router/client` (or your own boundary around the router). Do not treat promise resolution as a committed-route signal: rendering can still suspend, and a render-time redirect or 404 can start another navigation after the response is accepted. Observe the route fields above when you need the destination that was committed. To learn that a newer navigation cancelled yours while its response was pending, pass the experimental `unstable_onSuperseded` option to `push` or `replace`. For an instant navigation, its shell may already have painted. An accepted response is not cancelled merely because its components have not finished rendering.
+
+## View Transitions
+
+Waku commits a navigation inside a React transition, so animating one needs nothing from the router: wrap the part of the tree you want animated in React's `<ViewTransition>` and React drives the browser View Transitions API for you.
+
+```tsx
+'use client';
+
+import { ViewTransition } from 'react';
+import type { ReactNode } from 'react';
+
+export const AnimatedPage = ({ children }: { children: ReactNode }) => (
+  <ViewTransition>{children}</ViewTransition>
 );
 ```
 
-Because `unstable_startTransition` replaces React's transition, `useNavigationStatus_UNSTABLE()` stays `{ pending: false }` for links that use it.
+Call `addTransitionType` inside the `startTransition` that calls `router.push()` to vary the animation per navigation. A browser without the View Transitions API just applies the update without animating it.
 
-The prefetch, instant-navigation, and transition props in this guide are experimental and may change.
+The prefetch and instant-navigation props in this guide are experimental and may change.

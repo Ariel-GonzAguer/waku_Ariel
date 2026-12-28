@@ -22,6 +22,24 @@ test.describe(`ssr-catch-error`, () => {
     await expect(page.getByText('Something went wrong')).toBeVisible();
   });
 
+  test('the default root carries charset and viewport', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/no-error`);
+    await expect(page.locator('meta[charset]')).toHaveCount(1);
+    await expect(page.locator('meta[name="viewport"]')).toHaveAttribute(
+      'content',
+      'width=device-width, initial-scale=1',
+    );
+  });
+
+  test('a static element that cancels does not take the server down', async ({ request }) => {
+    await request.get(`http://localhost:${port}/cancel-static`, {
+      maxRedirects: 0,
+    });
+
+    const res = await request.get(`http://localhost:${port}/no-error`);
+    expect(res.status()).toBe(200);
+  });
+
   test('error inside Suspense inside ErrorBoundary', async ({ page }) => {
     const res = await page.goto(`http://localhost:${port}/suspense`);
     expect(res?.status()).toBe(200);
@@ -38,9 +56,7 @@ test.describe(`ssr-catch-error`, () => {
     await page.goto(`http://localhost:${port}/`);
     await waitForHydration(page);
     await page.getByText('Invalid page').click();
-    await expect(
-      page.getByText('Unexpected error in client fallback'),
-    ).toBeVisible();
+    await expect(page.getByText('Unexpected error in client fallback')).toBeVisible();
   });
 
   test('access invalid page directly', async ({ page }) => {
@@ -48,15 +64,22 @@ test.describe(`ssr-catch-error`, () => {
     await expect(page.getByText('Unauthorized')).toBeVisible();
   });
 
-  test('navigate back after invalid page through client router', async ({
-    page,
-  }) => {
+  test('navigate back after invalid page through client router', async ({ page }) => {
     await page.goto(`http://localhost:${port}/`);
     await waitForHydration(page);
     await page.getByText('Invalid page').click();
-    await expect(
-      page.getByText('Unexpected error in client fallback'),
-    ).toBeVisible();
+    await expect(page.getByText('Unexpected error in client fallback')).toBeVisible();
+    await page.goBack();
+    await expect(page.getByText('Home Page')).toBeVisible();
+  });
+
+  test('navigate back after invalid query through client router', async ({ page }) => {
+    await page.goto(`http://localhost:${port}/dynamic`);
+    await waitForHydration(page);
+    await page.getByText('Invalid query').click();
+    await expect(page.getByText('Unexpected error in client fallback')).toBeVisible();
+    // A query-only back-navigation keeps the path; the boundary reset must
+    // key on the query as well.
     await page.goBack();
     await expect(page.getByText('Home Page')).toBeVisible();
   });

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { ImageResponse, type ImageResponseOptions } from '@vercel/og';
 import { compilePost } from '../../../../components/post-page';
-import { getPostPaths } from '../../../../lib/get-file-name';
+import { readPostPaths } from '../../../../lib/find-file-name';
 
 // partially based on
 // https://tangled.org/@danabra.mov/overreacted/blob/main/og/generateImage.js
@@ -19,22 +19,20 @@ export const GET = async (request: Request) => {
   const url = new URL(request.url);
   const filename = url.pathname.split('/').pop()!;
   if (!filename.endsWith('.png')) {
-    return notFound();
+    return createNotFoundResponse();
   }
   const slug = filename.slice(0, -4);
 
   const result = await compilePost({ folder: './private/contents', slug });
   if (!result) {
-    return notFound();
+    return createNotFoundResponse();
   }
 
   fontOptions ??= {
     fonts: [
       {
         name: 'Inter',
-        data: readFileSync(
-          'node_modules/@fontsource/inter/files/inter-latin-500-normal.woff',
-        ),
+        data: readFileSync('node_modules/@fontsource/inter/files/inter-latin-500-normal.woff'),
         weight: 500,
       },
     ],
@@ -63,7 +61,7 @@ export const GET = async (request: Request) => {
   );
 };
 
-function notFound() {
+function createNotFoundResponse() {
   return new Response('Not Found', { status: 404 });
 }
 
@@ -202,7 +200,7 @@ function OgImageBlogPost({
 }
 
 export const getConfig = async () => {
-  const blogPaths = await getPostPaths('./private/contents');
+  const blogPaths = await readPostPaths('./private/contents');
 
   return {
     render: 'static',

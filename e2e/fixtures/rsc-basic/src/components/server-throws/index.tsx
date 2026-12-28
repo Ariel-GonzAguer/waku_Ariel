@@ -1,0 +1,11 @@
+import { ServerBox } from '../box.js';
+import { throws } from './actions.js';
+import { Counter } from './counter.js';
+
+export function ServerThrows() {
+  return (
+    <ServerBox data-testid="server-throws">
+      <Counter throws={throws} />
+    </ServerBox>
+  );
+}

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { compileMDX } from '../lib/compile-mdx';
+import { findFileName } from '../lib/find-file-name';
 import { getAuthor } from '../lib/get-author';
-import { getFileName } from '../lib/get-file-name';
 import type { GuideTag } from '../types';
 import { GuideTags } from './guide-list';
 import { components } from './mdx';
@@ -9,14 +9,8 @@ import { Meta } from './meta';
 import { Page } from './page';
 import { StarWaku } from './star-waku';
 
-export async function compilePost({
-  slug,
-  folder,
-}: {
-  slug: string;
-  folder: string;
-}) {
-  const fileName = await getFileName(folder, slug);
+export async function compilePost({ slug, folder }: { slug: string; folder: string }) {
+  const fileName = await findFileName(folder, slug);
 
   if (!fileName) {
     return null;
@@ -75,19 +69,16 @@ export async function PostPage({
         ogImageUrl={ogImageUrl}
       />
       <meta property="twitter:card" content="summary_large_image" />
-      <div className="relative z-10 mx-auto w-full max-w-[80ch] pt-16 text-white lg:pt-36 xl:-right-[calc(296px/2)] 2xl:right-auto">
+      <div className="xl:-right-37 relative z-10 mx-auto w-full max-w-[80ch] pt-16 text-white lg:pt-36 xl:max-w-[min(80ch,calc(100vw-296px-2rem))] 2xl:right-auto 2xl:max-w-[min(80ch,calc(100vw-296px*2-2rem))]">
         <div className="mb-8 flex items-center gap-2 sm:gap-4">
           {frontmatter.release && (
             <div>
               <div className="inline-block rounded-md bg-white px-2 py-1 font-simple text-[0.625rem] font-bold text-black sm:text-xs">
-                <span className="hidden uppercase sm:inline">Waku</span>{' '}
-                {frontmatter.release}
+                <span className="hidden uppercase sm:inline">Waku</span> {frontmatter.release}
               </div>
             </div>
           )}
-          {date && (
-            <div className="font-label text-[11px] text-gray-400">{date}</div>
-          )}
+          {date && <div className="font-label text-[11px] text-gray-400">{date}</div>}
         </div>
         <h1 className="font-headline text-pretty text-3xl leading-none sm:text-6xl">
           {frontmatter.title}
@@ -124,10 +115,10 @@ export async function PostPage({
         )}
         <hr className="mt-2 h-px border-none bg-gray-800" />
       </div>
-      <div className="relative z-10 mx-auto w-full max-w-[80ch] pt-8 lg:pt-16 xl:-right-[calc(296px/2)] 2xl:right-auto">
+      <div className="xl:-right-37 relative z-10 mx-auto w-full max-w-[80ch] pt-8 lg:pt-16 xl:max-w-[min(80ch,calc(100vw-296px-2rem))] 2xl:right-auto 2xl:max-w-[min(80ch,calc(100vw-296px*2-2rem))]">
         {content}
       </div>
-      <div className="relative z-10 mx-auto mb-8 mt-16 flex w-full max-w-[80ch] justify-center sm:mb-0 lg:mt-32 xl:-right-[calc(296px/2)] 2xl:right-auto">
+      <div className="xl:-right-37 relative z-10 mx-auto mb-8 mt-16 flex w-full max-w-[80ch] justify-center sm:mb-0 lg:mt-32 xl:max-w-[min(80ch,calc(100vw-296px-2rem))] 2xl:right-auto 2xl:max-w-[min(80ch,calc(100vw-296px*2-2rem))]">
         <StarWaku />
       </div>
     </Page>

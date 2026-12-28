@@ -1,4 +1,4 @@
-export default function PresetSlice({ id }: { id: string }) {
+export default function PresetSlice({ params: { id } }: { params: { id: string } }) {
   return <h4 data-testid="preset-slice">Preset Slice: {id}</h4>;
 }
 

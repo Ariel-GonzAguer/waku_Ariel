@@ -13,11 +13,9 @@ const { DIST_PUBLIC } = constants;
 const { rscMiddleware, middlewareRunner } = honoMiddleware;
 
 const DEFAULT_BODY_LIMIT_MAX_SIZE = 100 * 1024 * 1024;
-globalThis.__WAKU_HONO_NODE_SERVER_GET_REQUEST_LISTENER__ = getRequestListener;
-
 export default createServerEntryAdapter(
   (
-    { processRequest, processBuild, config, notFoundHtml },
+    { processRequest, processBuild, config },
     options?: {
       static?: boolean;
       assetsDir?: string;
@@ -32,21 +30,13 @@ export default createServerEntryAdapter(
       middlewareModules = {},
     } = options || {};
     const app = new Hono();
-    app.notFound((c) => {
-      if (notFoundHtml) {
-        return c.html(notFoundHtml, 404);
-      }
-      return c.text('404 Not Found', 404);
-    });
     if (bodyLimitOptions !== false) {
-      app.use(
-        bodyLimit(bodyLimitOptions ?? { maxSize: DEFAULT_BODY_LIMIT_MAX_SIZE }),
-      );
+      app.use(bodyLimit(bodyLimitOptions ?? { maxSize: DEFAULT_BODY_LIMIT_MAX_SIZE }));
     }
     for (const middlewareFn of middlewareFns) {
       app.use(middlewareFn({ app }));
     }
-    app.use(middlewareRunner(middlewareModules as never, { app }));
+    app.use(middlewareRunner(middlewareModules, { app }));
     app.use(rscMiddleware({ processRequest }));
     const buildOptions: BuildOptions = {
       assetsDir: options?.assetsDir || 'assets',
@@ -62,6 +52,7 @@ export default createServerEntryAdapter(
       build: processBuild,
       buildOptions,
       buildEnhancers: ['waku/adapters/vercel-build-enhancer'],
+      INTERNAL_getRequestListener: getRequestListener,
     };
   },
 );

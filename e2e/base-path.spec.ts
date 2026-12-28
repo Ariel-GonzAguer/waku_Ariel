@@ -74,12 +74,11 @@ test.describe(`base-path`, () => {
   });
 
   test('redirect Location carries basePath', async ({ request }) => {
-    // unstable_redirect('/static') must emit a base-prefixed Location so the
+    // requestRedirect('/static') must emit a base-prefixed Location so the
     // browser stays within the app (the redirect is built app-relative)
-    const res = await request.get(
-      `http://localhost:${port}/custom/base/redirect`,
-      { maxRedirects: 0 },
-    );
+    const res = await request.get(`http://localhost:${port}/custom/base/redirect`, {
+      maxRedirects: 0,
+    });
     expect(res.status()).toBe(307);
     expect(res.headers()['location']).toBe('/custom/base/static');
   });
@@ -90,47 +89,37 @@ test.describe(`base-path`, () => {
     await waitForHydration(page);
 
     // push
-    await page
-      .getByRole('button', { name: 'dynamic-push', exact: true })
-      .click();
+    await page.getByRole('button', { name: 'dynamic-push', exact: true }).click();
     await page.waitForURL(`${baseUrl}dynamic`);
-    await expect(
-      page.getByRole('heading', { name: 'Dynamic page' }),
-    ).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Dynamic page' })).toBeVisible();
 
     // push trailing slash
     await page.goto(baseUrl);
     await waitForHydration(page);
     await page.getByRole('button', { name: 'dynamic-push-trailing' }).click();
     await page.waitForURL(`${baseUrl}dynamic/`);
-    await expect(
-      page.getByRole('heading', { name: 'Dynamic page' }),
-    ).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Dynamic page' })).toBeVisible();
 
     // replace
     await page.goto(baseUrl);
     await waitForHydration(page);
     await page.getByRole('button', { name: 'dynamic-replace' }).click();
     await page.waitForURL(`${baseUrl}dynamic`);
-    await expect(
-      page.getByRole('heading', { name: 'Dynamic page' }),
-    ).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Dynamic page' })).toBeVisible();
   });
 
   // eslint-disable-next-line playwright/expect-expect
-  test('basic DEV', async ({ page, mode }) => {
-    test.skip(mode !== 'DEV', 'DEV only test');
+  test('basic DEV', { tag: '@dev' }, async ({ page }) => {
     await basicTest(page, `http://localhost:${port}/custom/base/`);
   });
 
   // eslint-disable-next-line playwright/expect-expect
-  test('basic PRD', async ({ page, mode }) => {
-    test.skip(mode !== 'PRD', 'PRD only test');
+  test('basic PRD', { tag: '@prd' }, async ({ page }) => {
     await basicTest(page, `http://localhost:${port}/custom/base/`);
 
     // test static
     await stopApp();
-    ({ port, stopApp } = await startApp(mode, {
+    ({ port, stopApp } = await startApp('PRD', {
       cmd: 'pnpm start-static',
     }));
     await basicTest(page, `http://localhost:${port}/custom/base/`);
@@ -147,26 +136,17 @@ async function basicTest(page: Page, baseUrl: string) {
   await expect(page.getByTestId('client-counter')).toHaveText('Count: 1');
 
   // style
-  await expect(page.locator('.test-style')).toHaveCSS(
-    'color',
-    'rgb(255, 150, 0)',
-  );
+  await expect(page.locator('.test-style')).toHaveCSS('color', 'rgb(255, 150, 0)');
 
   // client side navigation
   await page.getByRole('link', { name: 'Static' }).click();
   await page.waitForURL(`${baseUrl}static`);
-  await expect(
-    page.getByRole('heading', { name: 'Static page' }),
-  ).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Static page' })).toBeVisible();
 
   // ssr
   await page.goto(`${baseUrl}static`);
-  await expect(
-    page.getByRole('heading', { name: 'Static page' }),
-  ).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Static page' })).toBeVisible();
 
   await page.goto(`${baseUrl}static/`);
-  await expect(
-    page.getByRole('heading', { name: 'Static page' }),
-  ).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Static page' })).toBeVisible();
 }

@@ -15,7 +15,7 @@ This guide is intentionally narrow. Use it when you specifically need to transfo
 
 ### Step 1: Create a custom middleware
 
-Create a new file in `src/middleware/`. Waku automatically discovers and loads middleware from this directory.
+Create a new file in `src/middleware/`. In the default setup, Waku loads middleware from this directory automatically. With your own `src/waku.server.tsx`, pass it to the adapter; see [Middleware](/guides/middleware). The example imports from `hono`, so run `npm install hono` first.
 
 ```ts
 // ./src/middleware/stream-interceptor.ts
@@ -57,6 +57,6 @@ export default streamInterceptor;
 
 ### Step 2: Verify the changes
 
-After restarting the server, inspect the HTML source of your page. You should see the `lang` attribute on the `<html>` element.
+After restarting the server, inspect the HTML source of your page. You should see the `lang` attribute on the `<html>` element. In production this applies to dynamic pages only: static pages are served from `dist/public` before middleware runs, so set their `lang` in the root component instead.
 
 For more on request-scoped data, see [Request Context](/guides/request-context).

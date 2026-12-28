@@ -10,7 +10,22 @@
     "html_handling": "drop-trailing-slash"
   },
   "vars": {
-    "MAX_ITEMS": 10
+    "MAX_ITEMS": 10,
+    "GREETING": "hello"
+  },
+  "queues": {
+    "producers": [
+      {
+        "binding": "QUEUE",
+        "queue": "test-queue"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "test-queue",
+        "max_batch_timeout": 1
+      }
+    ]
   },
   "rules": [
     {

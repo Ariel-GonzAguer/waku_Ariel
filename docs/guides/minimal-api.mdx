@@ -21,25 +21,60 @@ If you are building an application, use `waku/router` instead. The minimal API d
 - automatic prerender planning
 - page conventions such as `layout.tsx`, `page.tsx`, or `404.tsx`
 
-If you need programmatic routing while keeping Waku's router behavior, see the [`createPages` reference](/create-pages) or [Custom Router](/guides/custom-router). If you are implementing a deployment/runtime adapter, start with [Adapter Authoring](/guides/adapter-authoring).
+If you need programmatic routing while keeping Waku's router behavior, see the [`createPages` reference](https://github.com/wakujs/waku/blob/main/docs/create-pages.mdx) or [Custom Router](/guides/custom-router). If you are implementing a deployment/runtime adapter, start with [Adapter Authoring](/guides/adapter-authoring).
 
-All `unstable_*` exports in this document are genuinely unstable and may change.
+Waku Router's use of these primitives is described in [Router Protocol](/guides/router-protocol). Its route IDs and navigation policy belong to Router, not Minimal.
+
+Exports marked `unstable_*` or `*_UNSTABLE` in this document may still change.
 
 ### API Surface
 
-The minimal API is small, but it exposes both server-side handlers and client-side rendering primitives:
+The Minimal API consists of server handler contracts and client rendering primitives:
 
-| Entry point           | Surface                      | Use when                                                              |
-| --------------------- | ---------------------------- | --------------------------------------------------------------------- |
-| `waku/minimal/server` | `unstable_defineHandlers`    | Defining `handleRequest` and `handleBuild`.                           |
-| `waku/minimal/server` | `unstable_defineServerEntry` | Writing server entries directly, usually for adapters.                |
-| `waku/minimal/client` | `Root`                       | Installing the minimal client runtime.                                |
-| `waku/minimal/client` | `Slot`                       | Rendering a server element by RSC ID.                                 |
-| `waku/minimal/client` | `Children`                   | Placing client-side `Slot` children inside a server-rendered element. |
-| `waku/minimal/client` | `useRefetch`                 | Fetching and merging another RSC payload.                             |
-| `waku/minimal/client` | `unstable_*` helpers         | Building router-like abstractions.                                    |
+| Entry point           | Surface                                                                                          | Use when                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| `waku/minimal/server` | `Unstable_Handlers`                                                                              | Defining `handleRequest` and `handleBuild` for an adapter.            |
+| `waku/minimal/server` | `Unstable_HandleRequest`, `Unstable_HandleBuild`                                                 | Typing individual handlers.                                           |
+| `waku/minimal/server` | `Unstable_RenderRsc`, `Unstable_RenderHtml`, `Unstable_RenderHtmlFallback`, `Unstable_Etags`     | Typing rendering utilities and validators.                            |
+| `waku/minimal/server` | `unstable_cancelRender`, `unstable_isRenderCancellation`, `unstable_hasRenderCancellationDigest` | Stopping a render and recognizing cancellation.                       |
+| `waku/minimal/server` | `unstable_cancelRenderStream`                                                                    | Discarding a render stream with a cancellation signal.                |
+| `waku/minimal/server` | `unstable_createWeakPromise`                                                                     | Publishing optional data without keeping an RSC render open.          |
+| `waku/minimal/client` | `unstable_hasRenderCancellationDigest`                                                           | Rethrowing cancellation in custom boundaries.                         |
+| `waku/minimal/client` | `unstable_shouldReloadForBuildIdMismatch`                                                        | Deciding to reload for a response from a different build.             |
+| `waku/minimal/client` | `Root_UNSTABLE`                                                                                  | Installing the minimal client runtime.                                |
+| `waku/minimal/client` | `Slot_UNSTABLE`                                                                                  | Rendering a server element by RSC ID.                                 |
+| `waku/minimal/client` | `Children_UNSTABLE`                                                                              | Placing client-side `Slot` children inside a server-rendered element. |
+| `waku/minimal/client` | `useFetchRsc_UNSTABLE`                                                                           | Fetching and decoding an RSC payload.                                 |
+| `waku/minimal/client` | `useMergeElements_UNSTABLE`                                                                      | Merging an RSC payload into the current element map.                  |
+| `waku/minimal/client` | `useElementsPromise_UNSTABLE`                                                                    | Reading the current element map.                                      |
+| `waku/minimal/client` | `useRegisterRscReloadListener_UNSTABLE`                                                          | Choosing the RSC input to refresh during development reloads.         |
+| `waku/minimal/client` | `unstable_combineElements`                                                                       | Combining element maps without losing their etags.                    |
+| `waku/minimal/client` | `unstable_formatRscUrl`                                                                          | Constructing an RSC payload URL.                                      |
 
-`Root`, `Slot`, and `Children` are the stable minimal client primitives. This guide does not document every exported helper from `waku/minimal/client`; undocumented exports are for Waku internals or custom integrations and should be treated as unstable.
+Examples below often import these as shorter names.
+
+`waku/adapter-builders` exports `Unstable_ServerEntry` for adapter authors
+who own a complete server entry. Waku's bootstrap and HTML renderer use private
+implementation modules.
+
+Advanced composition APIs remain available to any Minimal-based framework:
+
+- `unstable_combineElements(a, b, { filter })` selects keys from `b`
+  while preserving their validators.
+- `unstable_isImmutableElement(elements, slotId)` inspects a slot's immutable
+  status without exposing its validator.
+- `useMergeElements_UNSTABLE` accepts a merge callback for custom updates to
+  the Root's queued element promise.
+- `unstable_buildElements`, `Unstable_ElementSource`, and
+  `Unstable_BuiltElements` build payloads that omit slots the client already
+  holds, using the etags supplied to `handleRequest`.
+- `unstable_parseRequest(request)` inspects HTTP, RSC, and server-call URLs
+  without consuming their bodies. `unstable_formatRscUrl(rscPath, baseUrl)`
+  constructs a payload URL using the configured base path and RSC endpoint.
+  The formatter is available from both `waku/minimal/server` and
+  `waku/minimal/client`; it preserves the base URL's query and hash.
+  These support middleware in Minimal-based frameworks; request inspection
+  does not validate server function calls or authorize access.
 
 ### Mental Model
 
@@ -48,14 +83,14 @@ At this level, Waku gives you rendering primitives and very little policy.
 - `handleRequest` decides how each incoming request is handled.
 - `renderRsc` renders a React Server Components payload as a `ReadableStream`.
 - `renderHtml` renders the HTML shell that boots the client.
-- `Root` fetches and caches RSC payloads on the client.
+- `Root` fetches and owns the current RSC payload on the client.
 - `Slot` renders a named element from the RSC payload.
 - `handleBuild` decides which files are emitted during `waku build`.
 
 Two terms are important:
 
 - `RSC ID`: the key of an element returned by `renderRsc`.
-- `rscPath`: an application-defined string that identifies which RSC payload to fetch. Waku treats it as opaque.
+- `rscPath`: an application-defined string that identifies which RSC payload to fetch. It is sent in the request URL path, so Waku refuses an `rscPath` that has a `.` or `..` segment, also when percent-encoded, or contains `?`, `#`, `\` or a control character. Put free-form data, such as user input, in `rscParams`.
 
 If the server returns:
 
@@ -85,41 +120,31 @@ A minimal SSR setup has two entry points:
 `src/waku.server.tsx`:
 
 ```tsx
-import { unstable_defineHandlers as defineHandlers } from 'waku/minimal/server';
+import type { Unstable_Handlers as Handlers } from 'waku/minimal/server';
 import adapter from 'waku/adapters/default';
-import { Slot } from 'waku/minimal/client';
+import { Slot_UNSTABLE as Slot } from 'waku/minimal/client';
 import App from './components/App.js';
 
-const handlers = defineHandlers({
+const handlers: Handlers = {
   handleRequest: async (input, { renderRsc, renderHtml }) => {
-    if (input.type === 'component') {
+    if (input.type === 'rsc') {
       return renderRsc({ App: <App name={input.rscPath || 'Waku'} /> });
     }
-    if (input.type === 'custom' && input.pathname === '/') {
-      const rscPath = '';
-      return renderHtml(
-        await renderRsc({ App: <App name="Waku" /> }),
-        <Slot id="App" />,
-        { rscPath },
-      );
+    if (input.type === 'http' && input.pathname === '/') {
+      return renderHtml(await renderRsc({ App: <App name="Waku" /> }), <Slot id="App" />);
     }
     return null;
   },
 
-  handleBuild: async ({
-    renderRsc,
-    renderHtml,
-    rscPath2pathname,
-    generateFile,
-  }) => {
+  handleBuild: async ({ renderRsc, renderHtml, rscPathToFileName, generateFile }) => {
     const rscPath = '';
     const stream = await renderRsc({ App: <App name="Waku" /> });
     const [rscStream, htmlStream] = stream.tee();
-    await generateFile(rscPath2pathname(rscPath), rscStream);
-    const html = await renderHtml(htmlStream, <Slot id="App" />, { rscPath });
+    await generateFile(rscPathToFileName(rscPath), rscStream);
+    const html = await renderHtml(htmlStream, <Slot id="App" />);
     await generateFile('index.html', html.body!);
   },
-});
+};
 
 export default adapter(handlers);
 ```
@@ -129,7 +154,7 @@ export default adapter(handlers);
 ```tsx
 import { StrictMode } from 'react';
 import { createRoot, hydrateRoot } from 'react-dom/client';
-import { Root, Slot } from 'waku/minimal/client';
+import { Root_UNSTABLE as Root, Slot_UNSTABLE as Slot } from 'waku/minimal/client';
 
 const rootElement = (
   <StrictMode>
@@ -139,34 +164,40 @@ const rootElement = (
   </StrictMode>
 );
 
-if ((globalThis as any).__WAKU_HYDRATE__) {
+if (globalThis.__WAKU_HYDRATE__) {
   hydrateRoot(document, rootElement);
 } else {
   createRoot(document).render(rootElement);
 }
 ```
 
-`unstable_defineHandlers` is optional. It is currently an identity helper that gives you a typed place to define handlers before passing them to an adapter. Most examples in this repository pass the handler object directly to `adapter(...)`.
+Passing a handler object directly to `adapter(...)` also infers these types.
 
 ### Request Flow
 
 In the example above, a request to `/` looks like this:
 
-1. The adapter receives `GET /` and calls `handleRequest` with `input.type === 'custom'`.
+1. The adapter receives `GET /` and calls `handleRequest` with `input.type === 'http'`.
 2. `handleRequest` renders an RSC payload with `renderRsc(...)`.
 3. `handleRequest` passes that payload to `renderHtml(...)` together with an HTML tree containing `<Slot id="App" />`.
 4. The browser loads `src/waku.client.tsx`.
-5. `<Root>` fetches the RSC payload for `rscPath === ''`.
+5. `<Root>` reads the RSC payload streamed with the HTML. Later refetches of the whole page, such as development reloads, use its `initialRscPath`, which defaults to `''`.
 6. `<Slot id="App" />` renders the server element stored under the `App` key.
 
 ### Server API
 
-#### `unstable_defineHandlers`
+#### Handler Objects
 
-`unstable_defineHandlers` is the main server-side entry point from `waku/minimal/server`.
+Define `handleRequest` and `handleBuild` in the object passed to an adapter.
+Use `Handlers` when defining the object separately:
 
 ```tsx
-import { unstable_defineHandlers as defineHandlers } from 'waku/minimal/server';
+import type { Unstable_Handlers as Handlers } from 'waku/minimal/server';
+
+const handlers: Handlers = {
+  handleRequest: async () => null,
+  handleBuild: async () => {},
+};
 ```
 
 Use it when you want to:
@@ -175,7 +206,7 @@ Use it when you want to:
 - compose handlers before exporting them
 - keep type checking close to the handler object
 
-If you do not need that, this is equivalent:
+Or let the adapter infer the handler types:
 
 ```tsx
 import adapter from 'waku/adapters/default';
@@ -192,12 +223,11 @@ export default adapter({
 
 The `input` argument is one of the following shapes:
 
-| `input.type` | When it is used                                                      | Extra fields           |
-| ------------ | -------------------------------------------------------------------- | ---------------------- |
-| `component`  | RSC payload fetches initiated by `Root` or `useRefetch`              | `rscPath`, `rscParams` |
-| `function`   | Server function calls                                                | `fn`, `args`           |
-| `action`     | Server action submissions                                            | `fn`                   |
-| `custom`     | Ordinary HTTP requests such as document requests or custom endpoints | none                   |
+| `input.type` | When it is used                                                                          | Extra fields           |
+| ------------ | ---------------------------------------------------------------------------------------- | ---------------------- |
+| `rsc`        | RSC payload fetches initiated by `Root` or `fetchRsc`                                    | `rscPath`, `rscParams` |
+| `call`       | Server function calls                                                                    | `fn`, `args`           |
+| `http`       | Ordinary HTTP requests such as document requests, custom endpoints, and form submissions | `tryAction?`           |
 
 Every input also includes:
 
@@ -205,26 +235,26 @@ Every input also includes:
 - `req`: the original `Request` object
 
 `input.req` is the request for this handler. The Minimal API does not provide an
-ambient `unstable_getRequest()` (that is a router feature); pass `input.req`
+ambient `getRequest()` (that is a router feature); pass `input.req`
 where you need it, or wrap the body in your own `AsyncLocalStorage` to reach it
 from deeper components and server functions.
 
 Typical handling patterns:
 
-`component` requests usually return an RSC payload:
+`rsc` requests usually return an RSC payload:
 
 ```tsx
-if (input.type === 'component') {
+if (input.type === 'rsc') {
   return renderRsc({
     App: <App name={input.rscPath || 'Waku'} />,
   });
 }
 ```
 
-`function` requests usually execute the server function and return its result with the `value` option:
+`call` requests usually execute the server function and return its result with the `value` option:
 
 ```tsx
-if (input.type === 'function') {
+if (input.type === 'call') {
   const value = await input.fn(...input.args);
   return renderRsc({}, { value });
 }
@@ -233,69 +263,161 @@ if (input.type === 'function') {
 If a server function should also update the rendered server elements, return the updated elements and pass the function result with `value`:
 
 ```tsx
-if (input.type === 'function') {
+if (input.type === 'call') {
   const value = await input.fn(...input.args);
   return renderRsc({ App: <App name="Updated" /> }, { value });
 }
 ```
 
-`action` requests often re-render HTML and pass `formState`:
+On multipart `POST` requests, which may be no-JS server action submissions,
+the input carries `tryAction`. Calling it consumes the request body
+and resolves `{ action: true, formState }` for a decoded server action, or
+`{ action: false, formData }` with the parsed form data when the body
+contains no server action reference (a plain HTML form or a crawler) —
+route that to your ordinary `POST` handling. `tryAction` is memoized, so
+calling it again returns the same result, and it rejects cross-origin
+requests only when they carry an action reference: an ordinary
+cross-origin form post is delivered as form data. Requests without
+`tryAction` cannot be action submissions, and their body stays
+untouched unless you read it:
 
 ```tsx
-if (input.type === 'action' && input.pathname === '/') {
-  const formState = await input.fn();
-  return renderHtml(
-    await renderRsc({ App: <App name="Waku" /> }),
-    <Slot id="App" />,
-    {
-      rscPath: '',
-      formState,
-    },
-  );
+if (input.type === 'http' && input.pathname === '/') {
+  let formState;
+  if (input.tryAction) {
+    const result = await input.tryAction();
+    if (result.action) {
+      formState = result.formState;
+    } else {
+      // an ordinary multipart form: treat it like any other POST
+      await handlePost(result.formData);
+    }
+  }
+  return renderHtml(await renderRsc({ App: <App name="Waku" /> }), <Slot id="App" />, {
+    formState,
+  });
 }
 ```
 
-`custom` requests are where you implement document rendering and custom endpoints:
+`http` requests are where you implement document rendering and custom endpoints:
 
 ```tsx
-if (input.type === 'custom' && input.pathname === '/') {
-  return renderHtml(
-    await renderRsc({ App: <App name="Waku" /> }),
-    <Slot id="App" />,
-    { rscPath: '' },
-  );
+if (input.type === 'http' && input.pathname === '/') {
+  return renderHtml(await renderRsc({ App: <App name="Waku" /> }), <Slot id="App" />);
 }
 
-if (input.type === 'custom' && input.pathname === '/api/hello') {
+if (input.type === 'http' && input.pathname === '/api/hello') {
   return new Response('world');
 }
 ```
 
 The `utils` argument provides these helpers:
 
-| Utility                                     | Purpose                                                                                                                          |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `renderRsc(elements, options?)`             | Render an RSC payload as a `ReadableStream`. Object keys become RSC IDs; use `options.value` for a server function result.       |
-| `parseRsc(stream)`                          | Parse an RSC stream back into an elements object. Useful when you need to inspect an RSC payload rather than stream it directly. |
-| `renderHtml(elementsStream, html, options)` | Render the full HTML response that boots the client.                                                                             |
-| `loadBuildMetadata(key)`                    | Read metadata saved during `handleBuild`.                                                                                        |
+| Utility                                      | Purpose                                                                                                                    |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `renderRsc(elements, options?)`              | Render an RSC payload as a `ReadableStream`. Object keys become RSC IDs; use `options.value` for a server function result. |
+| `renderHtml(elementsStream, html, options?)` | Render the full HTML response that boots the client.                                                                       |
+| `renderHtmlFallback(options?)`               | Return the client-rendered HTML shell, without rendering an RSC tree.                                                      |
+| `loadBuildMetadata(key)`                     | Read metadata saved during `handleBuild`.                                                                                  |
 
 `handleRequest` may return any of the following:
 
-| Return value          | Meaning                                                                                                        |
-| --------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `ReadableStream`      | Waku wraps it in `new Response(stream)`.                                                                       |
-| `Response`            | Returned as-is.                                                                                                |
-| `'fallback'`          | Ask Waku to serve its fallback HTML response.                                                                  |
-| `null` or `undefined` | No direct response. For `/`, Waku still falls back to HTML. For other paths, the adapter receives no response. |
+| Return value          | Meaning                                                                                       |
+| --------------------- | --------------------------------------------------------------------------------------------- |
+| `ReadableStream`      | Waku wraps it in a response with `Cache-Control: private, no-store` and `Vary: X-Waku-Etags`. |
+| `Response`            | Returned as-is.                                                                               |
+| `null` or `undefined` | Unhandled. The adapter passes it to the next Hono handler, a 404 by default.                  |
 
 Important details:
 
-- `renderHtml` expects an options object such as `{ rscPath: '' }`.
+- `renderHtml` options are `formState`, `status` (default `200`) and `nonce`. The client `<Root>`'s `initialRscPath` decides which payload a page refetches.
+- `renderHtmlFallback({ nonce })` sets the CSP nonce on the client bootstrap script without rendering a route. Use the nonce from your response's CSP header for request-time fallback HTML, including dynamic routes with document SSR disabled. See [Configure CSP](/guides/csp).
+- `renderHtml` and `renderHtmlFallback` accept `unstable_extraScriptContent` for additional bootstrap code. `generateDefaultHtml(fileName, options)` accepts the fallback options for build-time bootstrap code; use request-specific nonces only with request-time HTML, not static files.
 - RSC IDs starting with `_` are reserved for Waku internals.
-- `rscPath` and `rscParams` are opaque application data. Waku does not assign them semantics.
-- On the client, RSC caching and prefetch reuse compare `rscParams` by identity. Reuse the same object or `URLSearchParams` instance if you want reuse; creating a fresh object each time is treated as different input.
-- Throwing from `handleRequest` turns into an HTTP error response. If you throw one of Waku's custom errors, status and location are preserved.
+- `rscPath` and `rscParams` are application data. Waku does not assign them semantics.
+- Each `fetchRsc` call issues a new request. A router-like abstraction can own prefetching and response reuse.
+
+#### HTTP Responses and Render Cancellation
+
+Return a `Response` from `handleRequest` to set HTTP status and headers. Helpers
+called before rendering can throw a `Response`; Waku returns it unchanged.
+Runtime Flight streams use `Cache-Control: private, no-store` because their
+content can depend on the request, including decisions made after streaming
+starts. They also carry `Vary: X-Waku-Etags`, because a payload built with the
+request's etags omits the slots the client holds. To set a different cache
+policy, return an explicit `Response` with your chosen headers, and keep that
+`Vary` header for such a payload.
+HTML responses from `renderHtml` and `renderHtmlFallback` carry the same
+`Cache-Control` header.
+To set a different cache policy, change it on the returned `Response`.
+HTTP responses are separate from the Flight payload. A client fetch receiving a
+non-success status rejects with an `Error` whose `cause` is the `Response`.
+Network failures retain the original fetch error, such as a `TypeError`.
+
+Use `unstable_cancelRender` to stop the current component or server function:
+
+```ts
+import { unstable_cancelRender as cancelRender } from 'waku/minimal/server';
+
+cancelRender();
+```
+
+`cancelRender(): never` throws internally. It carries no status or destination.
+Sibling components may continue rendering. On the client, the cancelled Slot
+reuses its last committed element. Entering cancellation can remount that content
+and reset its client state. If that element also cancels, or no element
+has committed, the Slot renders nothing. Cancellation does not restore an older
+tree after a Suspense fallback has committed. Keep edits that must survive
+cancellation above the affected Slot or in an application store. Changing its `id` does not remount
+it; use `<Slot key={id} id={id} />` when each ID should have
+its own lifetime. During SSR, React uses the nearest Suspense fallback or falls
+back to client rendering. Catch blocks and custom error boundaries must rethrow
+cancellation. `unstable_isRenderCancellation(error)` from `waku/minimal/server`
+recognizes the local signal. `unstable_hasRenderCancellationDigest(error)`,
+available from both Minimal entry points, recognizes a Flight-decoded
+cancellation. A server catch that handles both fresh and decoded values must
+check both predicates. Digest creation remains internal to the renderer.
+
+If cancellation escapes `handleRequest`, an HTTP request receives an empty 204
+response, leaving an existing browser document in place. An RSC or server-function
+request receives an empty RSC payload, so the client keeps its elements. This is
+a no-op; data already streamed is not rolled back. `unstable_buildElements` lets
+source-factory exceptions propagate, including cancellation, so that call returns
+no elements or new validators. Cancellation from a component during React rendering
+is encoded by Flight and handled by the Slot boundary.
+
+Use `unstable_cancelRenderStream(stream)` to discard a render stream with the
+same cancellation signal. It returns the stream's cancellation promise, or
+`undefined` for a null body. Handle that promise; cancellation of a tee or cloned
+stream can wait for its other consumer.
+
+Routers can transport navigation data independently from cancellation. Waku
+Router provides `requestRedirect` and `requestNotFound` for dynamic rendering,
+server functions, and runtime handler interceptors before `next()`; see
+[Redirects and Not Found](/guides/redirects-and-not-found).
+
+#### Weak Promises
+
+`unstable_createWeakPromise<T extends string>()` returns `{ promise, resolve }`
+for optional data that may become available during rendering. Pass `promise`
+directly as a top-level element of `renderRsc`:
+
+```tsx
+import { unstable_createWeakPromise as createWeakPromise } from 'waku/minimal/server';
+
+const { promise, resolve } = createWeakPromise();
+const stream = await renderRsc({
+  App: <App publish={resolve} />,
+  notice: promise,
+});
+```
+
+The first resolution wins and listeners run synchronously. Values must be
+strings; encode structured data yourself. An unresolved weak promise does not
+keep rendering open, and only values published while rendering is active reach
+the client. An unused decoded promise may remain pending or resolve to
+`undefined`. Observe it without suspending the page on it. Weak promises are
+supported only as top-level RSC elements.
 
 #### `handleBuild(utils)`
 
@@ -303,15 +425,16 @@ Important details:
 
 The build utilities are:
 
-| Utility                                     | Purpose                                                                                            |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `renderRsc(elements, options?)`             | Render an RSC payload stream. Use `options.value` for a server function result.                    |
-| `parseRsc(stream)`                          | Parse an RSC stream back into elements. Useful for build-time inspection.                          |
-| `renderHtml(elementsStream, html, options)` | Render HTML from an RSC stream and client shell.                                                   |
-| `rscPath2pathname(rscPath)`                 | Convert an RSC path into the correct output pathname for the RSC payload.                          |
-| `saveBuildMetadata(key, value)`             | Persist metadata that will later be available through `loadBuildMetadata(...)` in `handleRequest`. |
-| `generateFile(fileName, body)`              | Write a file to `dist/public`. Accepts `ReadableStream` or `string`.                               |
-| `generateDefaultHtml(fileName)`             | Write Waku's default fallback HTML to `dist/public`.                                               |
+| Utility                                      | Purpose                                                                                              |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `renderRsc(elements, options?)`              | Render an RSC payload stream. Use `options.value` for a server function result.                      |
+| `renderHtml(elementsStream, html, options?)` | Render HTML from an RSC stream and client shell.                                                     |
+| `rscPathToFileName(rscPath)`                 | Convert an RSC path into the file name of its RSC payload, relative to `dist/public`.                |
+| `saveBuildMetadata(key, value)`              | Persist metadata that will later be available through `loadBuildMetadata(...)` in `handleRequest`.   |
+| `generateFile(fileName, body)`               | Write a file to `dist/public`. Accepts `ReadableStream` or `string`.                                 |
+| `generateDefaultHtml(fileName, options?)`    | Write the default client-rendered HTML shell to `dist/public`, optionally with extra bootstrap code. |
+
+A `fileName` is a path under `dist/public` with `/` separators. `generateFile` and `generateDefaultHtml` throw for a name that leaves the directory or has a backslash.
 
 The most common patterns are:
 
@@ -327,16 +450,16 @@ Prerender one HTML page and one RSC payload:
 handleBuild: async ({
   renderRsc,
   renderHtml,
-  rscPath2pathname,
+  rscPathToFileName,
   generateFile,
 }) => {
   const rscPath = '';
   const stream = await renderRsc({ App: <App name="Waku" /> });
   const [rscStream, htmlStream] = stream.tee();
 
-  await generateFile(rscPath2pathname(rscPath), rscStream);
+  await generateFile(rscPathToFileName(rscPath), rscStream);
 
-  const html = await renderHtml(htmlStream, <Slot id="App" />, { rscPath });
+  const html = await renderHtml(htmlStream, <Slot id="App" />);
   await generateFile('index.html', html.body!);
 },
 ```
@@ -361,7 +484,7 @@ handleBuild: async ({ saveBuildMetadata }) => {
 },
 
 handleRequest: async (input, { renderRsc, loadBuildMetadata }) => {
-  if (input.type === 'component') {
+  if (input.type === 'rsc') {
     return renderRsc({
       App: (
         <App metadata={(await loadBuildMetadata(BUILD_METADATA_KEY)) || 'Empty'} />
@@ -375,9 +498,9 @@ handleRequest: async (input, { renderRsc, loadBuildMetadata }) => {
 Render during build:
 
 ```tsx
-handleBuild: async ({ renderRsc, generateFile, rscPath2pathname }) => {
+handleBuild: async ({ renderRsc, generateFile, rscPathToFileName }) => {
   const body = await renderRsc({ App: <App name="Waku" /> });
-  await generateFile(rscPath2pathname(''), body);
+  await generateFile(rscPathToFileName(''), body);
 },
 ```
 
@@ -392,22 +515,32 @@ The minimal client API lives in `waku/minimal/client`.
 `Root` is the top-level provider for the minimal client runtime.
 
 ```tsx
-import { Root } from 'waku/minimal/client';
+import { Root_UNSTABLE as Root } from 'waku/minimal/client';
 ```
 
 Props:
 
 - `initialRscPath?: string`
 - `initialRscParams?: unknown`
+- `rscEnhancers?: readonly Unstable_RscEnhancer[]`: a stable array defining the mount-time [request pipeline](#request-enhancers).
 - `children: ReactNode`
 
 Important behavior:
 
 - `initialRscPath` defaults to `''`.
-- `Root` is required for `Slot`, `Children`, and `useRefetch`.
-- The client store is a module-level singleton (normally one per document), so mounting multiple `Root` instances is not supported.
-- `Root` injects default head tags for charset, viewport, and generator.
-- For SSR or SSG, use `hydrateRoot(document, rootElement)` when `globalThis.__WAKU_HYDRATE__` is set.
+- `Root` is required for `Slot`, `Children`, `useElementsPromise`, `useMergeElements`,
+  and `useRegisterRscReloadListener`. Outside a
+  `Root`, `useFetchRsc` still works but runs no enhancers.
+- Each `Root` owns its client store. Bare server function calls use the `Root`
+  that was most recently mounted when the request starts.
+- A server function call sends the etags of the `Root`'s elements, so the server
+  can skip those slots. Right after the elements change, it may send none, and
+  no slot is skipped. In an effect, call it from the body of `useEffect`. From
+  `useLayoutEffect` or an effect cleanup, it may send the etags of the previous
+  elements, and the server can then skip a slot the `Root` needs.
+- `Root` injects a `generator` meta tag. Charset and viewport are yours to
+  declare.
+- For SSR or SSG, use `hydrateRoot(document, rootElement)` when `globalThis.__WAKU_HYDRATE__` is set. Hydration requires the streamed RSC payload supplied with Waku's rendered HTML; use `createRoot` for a fallback shell without it.
 - For purely client-side rendering, use `createRoot(document).render(rootElement)`.
 
 A standard bootstrap looks like this:
@@ -415,7 +548,7 @@ A standard bootstrap looks like this:
 ```tsx
 import { StrictMode } from 'react';
 import { createRoot, hydrateRoot } from 'react-dom/client';
-import { Root, Slot } from 'waku/minimal/client';
+import { Root_UNSTABLE as Root, Slot_UNSTABLE as Slot } from 'waku/minimal/client';
 
 const rootElement = (
   <StrictMode>
@@ -425,7 +558,7 @@ const rootElement = (
   </StrictMode>
 );
 
-if ((globalThis as any).__WAKU_HYDRATE__) {
+if (globalThis.__WAKU_HYDRATE__) {
   hydrateRoot(document, rootElement);
 } else {
   createRoot(document).render(rootElement);
@@ -437,7 +570,7 @@ if ((globalThis as any).__WAKU_HYDRATE__) {
 `Slot` renders a server element by RSC ID.
 
 ```tsx
-import { Slot } from 'waku/minimal/client';
+import { Slot_UNSTABLE as Slot } from 'waku/minimal/client';
 ```
 
 ```tsx
@@ -457,11 +590,13 @@ Rules:
 
 `Children` lets a server element render the client children passed to `Slot`.
 
+```tsx
+import { Children_UNSTABLE as Children } from 'waku/minimal/client';
+```
+
 Server:
 
 ```tsx
-import { Children } from 'waku/minimal/client';
-
 return renderRsc({
   App: (
     <App>
@@ -481,23 +616,43 @@ Client:
 
 This is useful for nested layouts and composition patterns where the server tree decides where client-provided children should appear.
 
-#### `useRefetch()`
+#### Reading Elements
 
-`useRefetch()` returns a function that fetches a new RSC payload and merges it into the current element map:
+`useElementsPromise` returns the enclosing Root's current element-map promise.
+Read it with React's `use`; the component suspends while the record is pending:
 
 ```tsx
-refetch(
-  rscPath: string,
-  rscParams?: unknown,
-  options?: { signal?: AbortSignal; onBuildIdMismatch?: () => void },
-)
+import { use } from 'react';
+import { useElementsPromise_UNSTABLE as useElementsPromise } from 'waku/minimal/client';
+
+const ElementIds = () => {
+  const elements = use(useElementsPromise());
+  return <p>{Object.keys(elements).join(', ')}</p>;
+};
 ```
 
-Example:
+The record is read-only. Use `combineElements` to construct a new map while
+preserving its etags, then pass it to `mergeElements` to update the Root.
+
+#### Refetching
+
+The Minimal API exposes fetching and merging separately. Define a hook for the behavior your application needs:
 
 ```tsx
-import { useTransition } from 'react';
-import { useRefetch } from 'waku/minimal/client';
+import { useCallback, useTransition } from 'react';
+import {
+  useFetchRsc_UNSTABLE as useFetchRsc,
+  useMergeElements_UNSTABLE as useMergeElements,
+} from 'waku/minimal/client';
+
+const useRefetch = () => {
+  const fetchRsc = useFetchRsc();
+  const mergeElements = useMergeElements();
+  return useCallback(
+    (rscPath: string, rscParams?: unknown) => mergeElements(fetchRsc(rscPath, rscParams)),
+    [fetchRsc, mergeElements],
+  );
+};
 
 const Counter = () => {
   const [isPending, startTransition] = useTransition();
@@ -520,10 +675,160 @@ const Counter = () => {
 Important behavior:
 
 - `refetch(...)` requests a new RSC payload for the given `rscPath` and optional `rscParams`.
-- Client-side cache reuse for `rscParams` is identity-based here as well.
 - The returned payload is merged into the current element map by key.
+- Each slot's etag stays with the element map Minimal made it in. Passing a map as `unstable_base` to `fetchRsc` sends its etags, so the server can skip the slots it holds. A map made by `combineElements` keeps them; a copy made with a spread or `Object.assign` does not. A request sends up to 4 KB of etags; the server renders the slots of the others again.
 - If you return only `InnerApp`, previously rendered elements such as `App` stay mounted.
 - If the refetch fails, the existing element map stays in place.
+- If the response comes from a different build, such as after a deploy, `fetchRsc` rejects. Reload the page to load the new build when `unstable_shouldReloadForBuildIdMismatch` returns `true` for the error. It does so at most once per build in a tab, so a response that stays mismatched cannot reload the page forever; where `sessionStorage` is unavailable, it does so every time. Pass `true` as its second argument for a reload that a user action starts, such as a navigation, to get `true` every time. The Root's initial fetch and server function calls reload on their own, once per build.
+
+With `unstable_base`, `fetchRsc` sends the base's validators and returns only
+the response entries. Omitted slots are not filled from the base. Passing this
+patch to `mergeElements` preserves the Root's queued values and removals.
+For a standalone snapshot, combine the retained base and response explicitly:
+
+```tsx
+import { unstable_combineElements as combineElements } from 'waku/minimal/client';
+
+const patch = await fetchRsc(rscPath, rscParams, {
+  unstable_base: retainedElements,
+});
+const snapshot = combineElements(retainedElements, patch);
+```
+
+Do not merge this request-time snapshot into a Root that may have queued other
+updates. Merge the patch with its latest elements.
+
+#### Custom Merges
+
+The optional second argument to `mergeElements` chooses the Root's next element
+promise. It receives the latest queued promise, including updates that have not
+rendered yet, and the incoming payload promise:
+
+Use `startTransition` when merging pending work to retain visible content.
+An urgent merge can show the nearest Suspense fallback if an earlier queued
+elements promise is still pending.
+
+```tsx
+mergeElements(response, (prevPromise, patchPromise) =>
+  Promise.all([prevPromise, patchPromise]).then(([prev, patch]) =>
+    combineElements(prev, combineElements(patch, clientElements)),
+  ),
+);
+```
+
+Return `previous` directly to leave the Root unchanged without introducing a
+pending promise. The callback must be pure; React can replay it with a different
+queued predecessor. Minimal reuses its result when the predecessor is the same.
+
+The incoming promise passed to the callback recovers a failed payload to an
+empty record. The promise returned by `mergeElements` is the original payload
+promise, so callers can handle its rejection. It does not wait for the custom
+merge or for React to render the update. To apply client entries only on success,
+transform the response before merging:
+
+```tsx
+mergeElements(response.then((received) => combineElements(received, clientElements)));
+```
+
+Use `combineElements` when retaining server entries so their etags follow their
+values. Minimal does not impose an eager rendering or stale-while-revalidate
+policy; Waku Router implements instant navigation with the merge callback.
+
+#### Development Reloads
+
+Development RSC reloads refetch the Root's initial `rscPath` and `rscParams` by
+default. Fetching and merging a different input does not change that target.
+
+`useRegisterRscReloadListener_UNSTABLE` returns a registrar for the enclosing
+Root. Register a callback that fetches and merges the current input with
+`{ replace: true }` to refresh that input after an edit. Without `replace`,
+listeners run alongside the Root's refetch. The registrar returns an unregister
+function for effect cleanup and is a no-op in production.
+
+#### Request enhancers
+
+Pass a fixed array of `Unstable_RscEnhancer` functions to `Root_UNSTABLE.rscEnhancers`. An enhancer can rewrite inputs, wrap the supplied transport, or transform decoded results. The last array entry is outermost: `[A, B]` sends requests through `B → A → server` and returns results through `server → A → B`.
+
+Configure the array in your [client entry](https://github.com/wakujs/waku/blob/main/docs/create-pages.mdx#client-entry-point):
+
+```tsx
+import { StrictMode } from 'react';
+import { createRoot, hydrateRoot } from 'react-dom/client';
+import { unstable_defaultRootOptions as defaultRootOptions } from 'waku/client';
+import { Root_UNSTABLE as Root, Slot_UNSTABLE as Slot } from 'waku/minimal/client';
+import type { Unstable_RscEnhancer } from 'waku/minimal/client';
+
+const createLocaleEnhancer =
+  (getLocale: () => string): Unstable_RscEnhancer =>
+  (next) =>
+  (path, params, options) =>
+    next(path, params, {
+      ...options,
+      fetch: (input, init) => {
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        headers.set('accept-language', getLocale());
+        return options.fetch(input, { ...init, headers });
+      },
+    });
+
+const enhancers = [createLocaleEnhancer(() => navigator.language)];
+const app = (
+  <StrictMode>
+    <Root rscEnhancers={enhancers}>
+      <Slot id="App" />
+    </Root>
+  </StrictMode>
+);
+if (globalThis.__WAKU_HYDRATE__) {
+  hydrateRoot(document, app, defaultRootOptions);
+} else {
+  createRoot(document, defaultRootOptions).render(app);
+}
+```
+
+- Treat the array as immutable and keep its reference stable across renders, including retries before the first commit. Create it before rendering React, as above: `useState` and `useMemo` inside an initially suspending component can be discarded on retry. Root copies the array for its mounted pipeline; remount with a new array to change it. Enhancers can read live state on every request without changing their membership.
+- The configured pipeline is available before descendant layout effects. `options.type` is `rsc` for a payload fetch and `call` for a server function call. Forward `options`, including the supplied `fetch` and abort signal.
+- Results contain `{ elements, value }`, where `value` is a server function's return value. Elements exclude Minimal's reserved keys. Use `unstable_combineElements` to change an element map while preserving its etags; a spread loses validators and prevents the server from skipping retained slots.
+- Client bootstrap fetches run the configured enhancers during render. Descendants can suspend on the result, showing an enclosing Suspense fallback. The bootstrap cache deduplicates Suspense retries by the initial path, params reference, and enhancer-array reference; separate Roots with the same cache identity may share a request. Use distinct stable enhancer arrays when independent bootstrap requests are required. If a bootstrap request fails before Root commits, resetting an enclosing error boundary with the same cache identity may reuse the rejected promise.
+- A streamed hydration payload bypasses enhancers: its request began before the client Root existed. Enhancers also run for subsequent Root-bound fetches, server function calls received by that Root, and its development reloads. A bare server function call goes to the Root mounted last, which need not be the one containing its caller.
+
+For the file-based Router, create the same stable array before rendering React and pass it as `<Router unstable_rscEnhancers={enhancers} />` in `src/waku.client.tsx`. These enhancers form the inner part of Router's pipeline; its private HTTP redirect and server-function-routing enhancers wrap them. They can delay or transform results before Router handles them. A decoded-result cache in this inner list does not retain metadata reconciled by Router. Minimal's array has no private Router layers, so custom routers own their full composition.
+
+##### Migrating effect-based integrations
+
+`useRegisterRscEnhancer_UNSTABLE` has been removed. Configure Root's `rscEnhancers` or Router's `unstable_rscEnhancers` in the client entry.
+
+Keep subscriptions, atom discovery, and HMR listeners in companion components. For example, `waku-jotai` v0.8.0 provides a per-app store, a stable enhancer, and a Provider sharing that store:
+
+```tsx
+// src/waku.client.tsx
+import { StrictMode } from 'react';
+import { createRoot, hydrateRoot } from 'react-dom/client';
+import { unstable_defaultRootOptions as defaultRootOptions } from 'waku/client';
+import { Router } from 'waku/router/client';
+import { createJotaiIntegration } from 'waku-jotai/router/client';
+
+const jotai = createJotaiIntegration();
+const enhancers = [jotai.rscEnhancer];
+const app = (
+  <StrictMode>
+    <jotai.Provider>
+      <Router unstable_rscEnhancers={enhancers} />
+    </jotai.Provider>
+  </StrictMode>
+);
+if (globalThis.__WAKU_HYDRATE__) {
+  hydrateRoot(document, app, defaultRootOptions);
+} else {
+  createRoot(document, defaultRootOptions).render(app);
+}
+```
+
+Minimal applications pass the same integration's enhancer to Root's `rscEnhancers` prop.
+
+The companion must publish discovered atom IDs to the runtime captured by the enhancer, using the same Jotai store as application components. Each request reads current values. Installation does not guarantee that asynchronous atom discovery has finished: unknown paths must pass through unchanged. Router prefetch keys also do not include atom values, so prefetched results can become stale when values change; declarative installation does not solve cache invalidation.
 
 ### Common Patterns
 
@@ -534,15 +839,11 @@ Use `renderHtml(...)` for document requests and leave `handleBuild` empty:
 ```tsx
 export default adapter({
   handleRequest: async (input, { renderRsc, renderHtml }) => {
-    if (input.type === 'component') {
+    if (input.type === 'rsc') {
       return renderRsc({ App: <App name={input.rscPath || 'Waku'} /> });
     }
-    if (input.type === 'custom' && input.pathname === '/') {
-      return renderHtml(
-        await renderRsc({ App: <App name="Waku" /> }),
-        <Slot id="App" />,
-        { rscPath: '' },
-      );
+    if (input.type === 'http' && input.pathname === '/') {
+      return renderHtml(await renderRsc({ App: <App name="Waku" /> }), <Slot id="App" />);
     }
     return null;
   },
@@ -552,10 +853,10 @@ export default adapter({
 
 #### Custom API endpoints
 
-Use `input.type === 'custom'` and return a `Response` directly:
+Use `input.type === 'http'` and return a `Response` directly:
 
 ```tsx
-if (input.type === 'custom' && input.pathname === '/api/hello') {
+if (input.type === 'http' && input.pathname === '/api/hello') {
   return new Response('world');
 }
 ```
@@ -565,7 +866,7 @@ if (input.type === 'custom' && input.pathname === '/api/hello') {
 Server functions typically return their result with the `value` option, and may optionally return updated server elements in the same payload:
 
 ```tsx
-if (input.type === 'function') {
+if (input.type === 'call') {
   const value = await input.fn(...input.args);
   return renderRsc({ App: <App name="Updated" /> }, { value });
 }
@@ -576,19 +877,12 @@ if (input.type === 'function') {
 Server actions often return HTML rather than a bare RSC payload so that the same flow works with or without JavaScript:
 
 ```tsx
-if (
-  (input.type === 'action' || input.type === 'custom') &&
-  input.pathname === '/'
-) {
-  const formState = input.type === 'action' ? await input.fn() : undefined;
-  return renderHtml(
-    await renderRsc({ App: <App name="Waku" /> }),
-    <Slot id="App" />,
-    {
-      rscPath: '',
-      formState,
-    },
-  );
+if (input.type === 'http' && input.pathname === '/') {
+  const result = input.tryAction ? await input.tryAction() : undefined;
+  const formState = result?.action ? result.formState : undefined;
+  return renderHtml(await renderRsc({ App: <App name="Waku" /> }), <Slot id="App" />, {
+    formState,
+  });
 }
 ```
 
@@ -597,15 +891,17 @@ if (
 - `renderHtml(...)` consumes its stream. Call `tee()` if you also need to emit that same payload as a file.
 - `Slot` IDs must exactly match the keys returned by `renderRsc(...)`.
 - `undefined` is invalid for slot values. Use `null` for an intentionally empty element.
-- `rscPath2pathname(...)` should be used instead of hardcoding RSC payload file names.
+- `rscPathToFileName(...)` should be used instead of hardcoding RSC payload file names.
 - `handleBuild` emits nothing unless you explicitly call `generateFile(...)` or `generateDefaultHtml(...)`.
-- Returning `'fallback'` is not the same as returning `null`. `'fallback'` explicitly asks Waku to generate the fallback HTML response.
 - The client bootstrap for SSR uses `hydrateRoot(document, ...)`, not `createRoot(document.getElementById('root')!)`.
+- `src/middleware` is loaded automatically only in the default setup. To keep it with your own entry, pass `middlewareModules` in the adapter options, as in [Middleware](/guides/middleware).
 - This API is intentionally low-level. If you find yourself rebuilding routing conventions, `waku/router` is probably the better fit.
 
 ### Adapter Authors
 
-`waku/minimal/server` also exports `unstable_defineServerEntry`. That is a lower-level hook than `unstable_defineHandlers` and is meant for adapter authors who need to work directly with server entries, request processing, and build processing. Most advanced users of the minimal API do not need it.
+Adapter authors own server entries, request processing, and build processing.
+`waku/adapter-builders` exports `Unstable_ServerEntry` for entries authored
+directly. Minimal applications normally pass their handlers to an adapter.
 
 For adapter implementation details, see [Adapter Authoring](/guides/adapter-authoring).
 

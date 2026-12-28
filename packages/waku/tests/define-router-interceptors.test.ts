@@ -2,11 +2,17 @@ import type { ReactNode } from 'react';
 import { createElement } from 'react';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { describe, expect, it, vi } from 'vitest';
+import type { RenderHtml } from '../src/lib/types.js';
+import {
+  unstable_cancelRender as cancelRender,
+  unstable_isRenderCancellation as isRenderCancellation,
+} from '../src/minimal/server.js';
+import { createConfiguredRouter } from '../src/router/create-pages-utils/router.js';
 import { createPages } from '../src/router/create-pages.js';
 import {
   type HandlerInterceptor,
-  unstable_getRequest as getRequest,
-  unstable_defineRouter,
+  getRequest,
+  requestNotFound,
 } from '../src/router/define-router.js';
 import { fsRouter } from '../src/router/fs-router.js';
 
@@ -23,15 +29,12 @@ const makeStream = () =>
     },
   });
 
-const make404Router = (
-  renderer: () => ReactNode,
-  unstable_interceptors: HandlerInterceptor[],
-) =>
-  unstable_defineRouter({
+const make404Router = (renderer: () => ReactNode, unstable_interceptors: HandlerInterceptor[]) =>
+  createConfiguredRouter({
     getConfigs: async () => [
       {
         type: 'route' as const,
-        path: [{ type: 'literal' as const, name: '404' }],
+        pathSpec: [{ type: 'literal' as const, name: '404' }],
         isStatic: false,
         rootElement: { isStatic: false, renderer: () => 'root' },
         routeElement: { isStatic: false, renderer },
@@ -42,29 +45,32 @@ const make404Router = (
   });
 
 const callHandleRequest = (
-  router: ReturnType<typeof unstable_defineRouter>,
+  router: ReturnType<typeof createConfiguredRouter>,
   pathname = '/missing',
 ) =>
   router.handleRequest(
     {
-      type: 'custom',
+      type: 'http',
       pathname,
       req: new Request(`http://localhost${pathname}`),
     },
     {
       renderRsc: vi.fn().mockResolvedValue(makeStream()),
-      parseRsc: vi.fn(),
-      renderHtml: vi.fn().mockResolvedValue(new Response('ok')),
+      renderHtml: vi
+        .fn<RenderHtml>()
+        .mockImplementation(
+          async (_stream, _html, { status } = {}) => new Response('ok', { status: status ?? 200 }),
+        ),
+      renderHtmlFallback: vi.fn(),
       loadBuildMetadata: vi.fn(),
     },
   );
 
-const callHandleBuild = (router: ReturnType<typeof unstable_defineRouter>) =>
+const callHandleBuild = (router: ReturnType<typeof createConfiguredRouter>) =>
   router.handleBuild({
     renderRsc: vi.fn().mockResolvedValue(makeStream()),
-    parseRsc: vi.fn(),
     renderHtml: vi.fn().mockResolvedValue(new Response('ok')),
-    rscPath2pathname: (rscPath: string) => '/' + rscPath,
+    rscPathToFileName: (rscPath: string) => '/' + rscPath,
     saveBuildMetadata: vi.fn().mockResolvedValue(undefined),
     generateFile: vi.fn().mockResolvedValue(undefined),
     generateDefaultHtml: vi.fn().mockResolvedValue(undefined),
@@ -121,6 +127,38 @@ describe('define-router handler interceptors', () => {
     await callHandleRequest(router);
 
     expect(seen).toBe('from-interceptor');
+  });
+
+  it('preserves interceptor ALS when next renders the requested custom 404', async () => {
+    const als = new AsyncLocalStorage<string>();
+    let seen: string | undefined;
+    const router = make404Router(() => {
+      seen = als.getStore();
+      return 'not found';
+    }, [
+      (next) =>
+        als.run('from-interceptor', async () => {
+          requestNotFound();
+          return next();
+        }),
+    ]);
+
+    await callHandleRequest(router);
+
+    expect(seen).toBe('from-interceptor');
+    expect(als.getStore()).toBeUndefined();
+  });
+
+  it('lets cancellation escape when an interceptor does not call next', async () => {
+    const render = vi.fn(() => 'not found');
+    const router = make404Router(render, [
+      async () => {
+        requestNotFound();
+        cancelRender();
+      },
+    ]);
+    await expect(callHandleRequest(router)).rejects.toSatisfy(isRenderCancellation);
+    expect(render).not.toHaveBeenCalled();
   });
 
   it('runs createInterceptor-registered interceptors in createPages', async () => {
@@ -186,11 +224,11 @@ describe('define-router handler interceptors', () => {
     const als = new AsyncLocalStorage<string>();
     let seen: string | undefined;
     let seenUrl: string | undefined;
-    const router = unstable_defineRouter({
+    const router = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'route' as const,
-          path: [{ type: 'literal' as const, name: 'dyn' }],
+          pathSpec: [{ type: 'literal' as const, name: 'dyn' }],
           // dynamic route: its static root/layout elements still pre-render
           isStatic: false,
           rootElement: {
@@ -217,11 +255,11 @@ describe('define-router handler interceptors', () => {
   it('runs interceptors around the deferred static-route html render', async () => {
     const als = new AsyncLocalStorage<string>();
     let seenInHtml: string | undefined;
-    const router = unstable_defineRouter({
+    const router = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'route' as const,
-          path: [{ type: 'literal' as const, name: 'static' }],
+          pathSpec: [{ type: 'literal' as const, name: 'static' }],
           isStatic: true,
           rootElement: { isStatic: true, renderer: () => 'root' },
           routeElement: { isStatic: true, renderer: () => 'route' },
@@ -233,13 +271,12 @@ describe('define-router handler interceptors', () => {
 
     await router.handleBuild({
       renderRsc: vi.fn().mockResolvedValue(makeStream()),
-      parseRsc: vi.fn(),
       // The static HTML render is deferred; it must still run in scope.
       renderHtml: vi.fn().mockImplementation(async () => {
         seenInHtml = als.getStore();
         return new Response('ok');
       }),
-      rscPath2pathname: (rscPath: string) => '/' + rscPath,
+      rscPathToFileName: (rscPath: string) => '/' + rscPath,
       saveBuildMetadata: vi.fn().mockResolvedValue(undefined),
       generateFile: vi.fn().mockResolvedValue(undefined),
       generateDefaultHtml: vi.fn().mockResolvedValue(undefined),

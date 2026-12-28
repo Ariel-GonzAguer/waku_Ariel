@@ -1,22 +1,16 @@
 import type { ReactNode } from 'react';
 import { createElement } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import {
-  ETAG_ID_PREFIX,
-  IMMUTABLE_ETAG,
-  parseClientEtags,
-} from '../src/lib/utils/etags.js';
-import type { Etags } from '../src/lib/utils/etags.js';
-import { unstable_defineRouter } from '../src/router/define-router.js';
+import { ETAGS_ID, IMMUTABLE_ETAG, parseClientEtags } from '../src/lib/utils-isomorphic/etags.js';
+import type { Etags } from '../src/lib/utils-isomorphic/etags.js';
+import { createConfiguredRouter } from '../src/router/create-pages-utils/router.js';
 import {
   IS_STATIC_ID,
   encodeRoutePath,
   encodeSliceId,
-} from '../src/router/isomorphic-utils/route-path.js';
+} from '../src/router/isomorphic-utils/router-protocol.js';
 
 vi.mock('../src/server.js', () => ({
-  // Static slots round-trip through serialize/deserialize; for these tests the
-  // identity of the deserialized element does not matter, only its presence.
   deserializeRsc: vi.fn().mockResolvedValue('static-element'),
   serializeRsc: vi.fn().mockResolvedValue(new Uint8Array([1])),
 }));
@@ -34,15 +28,15 @@ type Option = { routePath: string; query: string | undefined };
 type ElementSpec = {
   isStatic: boolean;
   renderer: (option: Option) => ReactNode;
-  getEtagFromOption?: (option: Option) => Promise<string | undefined>;
+  getEtagFromOptions?: (option: Option) => Promise<string | undefined>;
 };
 
 const buildRouter = (elements: Record<string, ElementSpec>) =>
-  unstable_defineRouter({
+  createConfiguredRouter({
     getConfigs: async () => [
       {
         type: 'route' as const,
-        path: [{ type: 'literal' as const, name: 'foo' }],
+        pathSpec: [{ type: 'literal' as const, name: 'foo' }],
         isStatic: false,
         rootElement: { isStatic: false, renderer: () => 'root' },
         routeElement: { isStatic: false, renderer: () => 'route' },
@@ -52,17 +46,17 @@ const buildRouter = (elements: Record<string, ElementSpec>) =>
   });
 
 // Drive a single RSC request and reconstruct the on-wire record: the `elements`
-// the router passes to renderRsc, merged with its `etags` re-encoded as
-// `_etag:<slot>` keys (what renderRsc attaches post-validation).
+// the router passes to renderRsc, merged with its `etags` re-encoded as one
+// `_etags` object (what renderRsc attaches post-validation).
 const drive = async (
-  router: ReturnType<typeof unstable_defineRouter>,
+  router: ReturnType<typeof createConfiguredRouter>,
   etags: Etags,
   rscPath = encodeRoutePath('/foo'),
 ): Promise<Record<string, unknown>> => {
   let captured: Record<string, unknown> = {};
   await router.handleRequest(
     {
-      type: 'component',
+      type: 'rsc',
       pathname: '/foo',
       rscPath,
       rscParams: undefined,
@@ -75,15 +69,12 @@ const drive = async (
           elements: Record<string, unknown>,
           options?: { etags?: Record<string, unknown> },
         ) => {
-          captured = { ...elements };
-          for (const [slotId, tag] of Object.entries(options?.etags ?? {})) {
-            captured[ETAG_ID_PREFIX + slotId] = tag;
-          }
+          captured = { ...elements, [ETAGS_ID]: options?.etags ?? {} };
           return makeStream();
         },
       ),
-      parseRsc: vi.fn(),
       renderHtml: vi.fn(),
+      renderHtmlFallback: vi.fn(),
       loadBuildMetadata: vi.fn(),
     },
   );
@@ -91,19 +82,46 @@ const drive = async (
 };
 
 const getEntries = (
-  router: ReturnType<typeof unstable_defineRouter>,
+  router: ReturnType<typeof createConfiguredRouter>,
   clientEtags?: Record<string, string | typeof IMMUTABLE_ETAG>,
 ): Promise<Record<string, unknown>> => drive(router, clientEtags ?? {});
 
 // Drive with a raw, un-serialized etags header value parsed through the real
 // minimal parser (for legacy/malformed inputs), mirroring what getInput does.
 const getEntriesWithEtagsHeader = (
-  router: ReturnType<typeof unstable_defineRouter>,
+  router: ReturnType<typeof createConfiguredRouter>,
   etagsHeader: string,
-): Promise<Record<string, unknown>> =>
-  drive(router, parseClientEtags(etagsHeader));
+): Promise<Record<string, unknown>> => drive(router, parseClientEtags(etagsHeader));
 
-const etagKey = (slotId: string) => `${ETAG_ID_PREFIX}${slotId}`;
+// Same as `drive`, but for a page request: an html render must carry every
+// slot, so the etags a client sends along have to be ignored.
+const driveHtml = async (
+  router: ReturnType<typeof createConfiguredRouter>,
+  etags: Etags,
+): Promise<Record<string, unknown>> => {
+  let captured: Record<string, unknown> = {};
+  await router.handleRequest(
+    {
+      type: 'http',
+      pathname: '/foo',
+      req: new Request('http://localhost/foo'),
+      etags,
+    },
+    {
+      renderRsc: vi.fn(async (elements: Record<string, unknown>) => {
+        captured = { ...elements };
+        return makeStream();
+      }),
+      renderHtml: vi.fn(async () => new Response('ok')),
+      renderHtmlFallback: vi.fn(),
+      loadBuildMetadata: vi.fn(),
+    },
+  );
+  return captured;
+};
+
+const etagOf = (entries: Record<string, unknown>, slotId: string) =>
+  (entries[ETAGS_ID] as Etags | undefined)?.[slotId];
 
 describe('define-router etags (per-slot omit)', () => {
   it('sends a dynamic slot with its etag when the client has none', async () => {
@@ -111,13 +129,13 @@ describe('define-router etags (per-slot omit)', () => {
       page: {
         isStatic: false,
         renderer: () => createElement('div', null, 'page'),
-        getEtagFromOption: async () => 'v1',
+        getEtagFromOptions: async () => 'v1',
       },
     });
 
     const entries = await getEntries(router);
     expect('page' in entries).toBe(true);
-    expect(entries[etagKey('page')]).toBe('v1');
+    expect(etagOf(entries, 'page')).toBe('v1');
   });
 
   it('omits a dynamic slot when the client etag still matches', async () => {
@@ -125,13 +143,26 @@ describe('define-router etags (per-slot omit)', () => {
       page: {
         isStatic: false,
         renderer: () => createElement('div', null, 'page'),
-        getEtagFromOption: async () => 'v1',
+        getEtagFromOptions: async () => 'v1',
       },
     });
 
     const entries = await getEntries(router, { page: 'v1' });
     expect('page' in entries).toBe(false);
-    expect(etagKey('page') in entries).toBe(false);
+    expect(etagOf(entries, 'page')).toBeUndefined();
+  });
+
+  it('keeps a slot in html even when the client etag matches', async () => {
+    const router = buildRouter({
+      page: {
+        isStatic: false,
+        renderer: () => createElement('div', null, 'page'),
+        getEtagFromOptions: async () => 'v1',
+      },
+    });
+
+    const entries = await driveHtml(router, { page: 'v1' });
+    expect('page' in entries).toBe(true);
   });
 
   it('re-sends a dynamic slot with the new etag when it changed', async () => {
@@ -140,7 +171,7 @@ describe('define-router etags (per-slot omit)', () => {
       page: {
         isStatic: false,
         renderer: () => createElement('div', null, 'page'),
-        getEtagFromOption: async () => tag,
+        getEtagFromOptions: async () => tag,
       },
     });
 
@@ -148,7 +179,7 @@ describe('define-router etags (per-slot omit)', () => {
     tag = 'v2';
     const entries = await getEntries(router, { page: 'v1' });
     expect('page' in entries).toBe(true);
-    expect(entries[etagKey('page')]).toBe('v2');
+    expect(etagOf(entries, 'page')).toBe('v2');
   });
 
   it('always sends a dynamic slot without a getEtag (no etag carried)', async () => {
@@ -161,7 +192,7 @@ describe('define-router etags (per-slot omit)', () => {
 
     const entries = await getEntries(router);
     expect('page' in entries).toBe(true);
-    expect(etagKey('page') in entries).toBe(false);
+    expect(etagOf(entries, 'page')).toBeUndefined();
   });
 
   it('clears a stale etag when a dynamic slot no longer provides one', async () => {
@@ -170,7 +201,7 @@ describe('define-router etags (per-slot omit)', () => {
       page: {
         isStatic: false,
         renderer: () => createElement('div', null, 'page'),
-        getEtagFromOption: async () => tag,
+        getEtagFromOptions: async () => tag,
       },
     });
 
@@ -179,7 +210,7 @@ describe('define-router etags (per-slot omit)', () => {
     tag = undefined;
     const entries = await getEntries(router, { page: 'v1' });
     expect('page' in entries).toBe(true);
-    expect(entries[etagKey('page')]).toBe('');
+    expect(etagOf(entries, 'page')).toBe('');
   });
 
   it('uses the static sentinel etag for static slots and omits on match', async () => {
@@ -189,11 +220,11 @@ describe('define-router etags (per-slot omit)', () => {
 
     const first = await getEntries(router);
     expect('page' in first).toBe(true);
-    expect(first[etagKey('page')]).toBe(IMMUTABLE_ETAG);
+    expect(etagOf(first, 'page')).toBe(IMMUTABLE_ETAG);
 
     const second = await getEntries(router, { page: IMMUTABLE_ETAG });
     expect('page' in second).toBe(false);
-    expect(etagKey('page') in second).toBe(false);
+    expect(etagOf(second, 'page')).toBeUndefined();
   });
 
   it('ignores a getEtag on a static slot (tag stays the sentinel)', async () => {
@@ -201,12 +232,12 @@ describe('define-router etags (per-slot omit)', () => {
       page: {
         isStatic: true,
         renderer: () => createElement('div'),
-        getEtagFromOption: async () => 'should-be-ignored',
+        getEtagFromOptions: async () => 'should-be-ignored',
       },
     });
 
     const entries = await getEntries(router);
-    expect(entries[etagKey('page')]).toBe(IMMUTABLE_ETAG);
+    expect(etagOf(entries, 'page')).toBe(IMMUTABLE_ETAG);
   });
 
   it('passes the element option to getEtag', async () => {
@@ -215,7 +246,7 @@ describe('define-router etags (per-slot omit)', () => {
       page: {
         isStatic: false,
         renderer: () => createElement('div'),
-        getEtagFromOption: async (option) => {
+        getEtagFromOptions: async (option) => {
           seen.push(option);
           return 'v1';
         },
@@ -228,11 +259,11 @@ describe('define-router etags (per-slot omit)', () => {
 
   it('applies the same etag omit to a dynamic slice', async () => {
     let sliceTag = 'sv1';
-    const router = unstable_defineRouter({
+    const router = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'route' as const,
-          path: [{ type: 'literal' as const, name: 'foo' }],
+          pathSpec: [{ type: 'literal' as const, name: 'foo' }],
           isStatic: false,
           rootElement: { isStatic: false, renderer: () => 'root' },
           routeElement: { isStatic: false, renderer: () => 'route' },
@@ -252,7 +283,7 @@ describe('define-router etags (per-slot omit)', () => {
 
     const first = await getEntries(router);
     expect(slot in first).toBe(true);
-    expect(first[etagKey(slot)]).toBe('sv1');
+    expect(etagOf(first, slot)).toBe('sv1');
 
     const omitted = await getEntries(router, { [slot]: 'sv1' });
     expect(slot in omitted).toBe(false);
@@ -261,12 +292,12 @@ describe('define-router etags (per-slot omit)', () => {
     sliceTag = 'sv2';
     const resent = await getEntries(router, { [slot]: 'sv1' });
     expect(slot in resent).toBe(true);
-    expect(resent[etagKey(slot)]).toBe('sv2');
+    expect(etagOf(resent, slot)).toBe('sv2');
   });
 
   it('resolves the etag before rendering on a slice request, so a concurrent invalidation cannot tag stale content', async () => {
     const calls: string[] = [];
-    const router = unstable_defineRouter({
+    const router = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'slice' as const,
@@ -290,16 +321,16 @@ describe('define-router etags (per-slot omit)', () => {
 
   it('applies the etag omit to the root element', async () => {
     let tag = 'r1';
-    const router = unstable_defineRouter({
+    const router = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'route' as const,
-          path: [{ type: 'literal' as const, name: 'foo' }],
+          pathSpec: [{ type: 'literal' as const, name: 'foo' }],
           isStatic: false,
           rootElement: {
             isStatic: false,
             renderer: () => 'root',
-            getEtagFromOption: async () => tag,
+            getEtagFromOptions: async () => tag,
           },
           routeElement: { isStatic: false, renderer: () => 'route' },
           elements: {},
@@ -309,7 +340,7 @@ describe('define-router etags (per-slot omit)', () => {
 
     const first = await getEntries(router);
     expect('root' in first).toBe(true);
-    expect(first[etagKey('root')]).toBe('r1');
+    expect(etagOf(first, 'root')).toBe('r1');
 
     const omitted = await getEntries(router, { root: 'r1' });
     expect('root' in omitted).toBe(false);
@@ -318,29 +349,29 @@ describe('define-router etags (per-slot omit)', () => {
     tag = 'r2';
     const resent = await getEntries(router, { root: 'r1' });
     expect('root' in resent).toBe(true);
-    expect(resent[etagKey('root')]).toBe('r2');
+    expect(etagOf(resent, 'root')).toBe('r2');
   });
 
   it('resolves each slot independently in one response', async () => {
     let pageTag: string | undefined = 'p1';
     let sliceTag: string | undefined = 's1';
-    const router = unstable_defineRouter({
+    const router = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'route' as const,
-          path: [{ type: 'literal' as const, name: 'foo' }],
+          pathSpec: [{ type: 'literal' as const, name: 'foo' }],
           isStatic: false,
           rootElement: {
             isStatic: false,
             renderer: () => 'root',
-            getEtagFromOption: async () => 'r1',
+            getEtagFromOptions: async () => 'r1',
           },
           routeElement: { isStatic: false, renderer: () => 'route' },
           elements: {
             page: {
               isStatic: false,
               renderer: () => createElement('div', null, 'page'),
-              getEtagFromOption: async () => pageTag,
+              getEtagFromOptions: async () => pageTag,
             },
           },
           slices: ['mySlice'],
@@ -366,17 +397,17 @@ describe('define-router etags (per-slot omit)', () => {
 
     expect('root' in entries).toBe(false); // unchanged -> omitted
     expect(entries.page).toBeDefined(); // changed -> re-sent
-    expect(entries[etagKey('page')]).toBe('p2');
+    expect(etagOf(entries, 'page')).toBe('p2');
     expect(entries['slice:mySlice']).toBeDefined(); // lost tag -> re-sent
-    expect(entries[etagKey('slice:mySlice')]).toBe(''); // cleared
+    expect(etagOf(entries, 'slice:mySlice')).toBe(''); // cleared
   });
 
   it('marks a static slice by the etag sentinel, not an IS_STATIC marker', async () => {
-    const router = unstable_defineRouter({
+    const router = createConfiguredRouter({
       getConfigs: async () => [
         {
           type: 'route' as const,
-          path: [{ type: 'literal' as const, name: 'foo' }],
+          pathSpec: [{ type: 'literal' as const, name: 'foo' }],
           isStatic: false,
           rootElement: { isStatic: false, renderer: () => 'root' },
           routeElement: { isStatic: false, renderer: () => 'route' },
@@ -399,7 +430,7 @@ describe('define-router etags (per-slot omit)', () => {
 
     const entries = await getEntries(router);
     expect(entries['slice:mySlice']).toBeDefined();
-    expect(entries[etagKey('slice:mySlice')]).toBe(IMMUTABLE_ETAG);
+    expect(etagOf(entries, 'slice:mySlice')).toBe(IMMUTABLE_ETAG);
     // the etag is the only static signal; no IS_STATIC:<slot> marker
     expect(`${IS_STATIC_ID}:slice:mySlice` in entries).toBe(false);
   });
@@ -418,15 +449,13 @@ describe('define-router etags (per-slot omit)', () => {
     ]) {
       const entries = await getEntriesWithEtagsHeader(build(), header);
       expect('page' in entries).toBe(true);
-      expect(entries[etagKey('page')]).toBe(IMMUTABLE_ETAG);
+      expect(etagOf(entries, 'page')).toBe(IMMUTABLE_ETAG);
     }
   });
 
   it('parseClientEtags keeps only string and sentinel values', () => {
     expect(
-      parseClientEtags(
-        JSON.stringify({ keep: 'v1', sentinel: IMMUTABLE_ETAG, drop: 123 }),
-      ),
+      parseClientEtags(JSON.stringify({ keep: 'v1', sentinel: IMMUTABLE_ETAG, drop: 123 })),
     ).toEqual({ keep: 'v1', sentinel: IMMUTABLE_ETAG });
   });
 });
